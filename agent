@@ -20,7 +20,7 @@ fi
 # TODO: Add ability to update tmux.conf and .bashrc with -T and -B
 
 update_quadlet() {
-  if [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
+  if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
     {
       printf '[Unit]\n'
       printf 'Description=Squid egress proxy for %s sandboxes\n' "$progname"
@@ -62,7 +62,7 @@ update_quadlet() {
 }
 
 update_service_files() {
-  if [[ ! -e "$HOME"/.config/systemd/user/"$progname"-egress-network.service ||
+  if $force_update || [[ ! -e "$HOME"/.config/systemd/user/"$progname"-egress-network.service ||
         ! -e "$HOME"/.config/systemd/user/"$progname"-internal-network.service ||
         ! -e "$HOME"/.config/systemd/user/"$progname"-squid.service ]]; then
     /usr/lib/systemd/system-generators/podman-system-generator --user "$HOME"/.config/systemd/user
@@ -71,7 +71,7 @@ update_service_files() {
 }
 
 update_squid_conf() {
-  if [[ ! -e "$HOME"/.config/"$progname"/squid.conf ]]; then
+  if $force_update || [[ ! -e "$HOME"/.config/"$progname"/squid.conf ]]; then
     # squid.conf contents
     cat <<EOF > "$HOME"/.config/"$progname"/squid.conf
     # Add additional acls here (domains + subdomains must have leading dot)
@@ -147,7 +147,7 @@ EOF
 
 update_network_defs() {
   # Create network definition for internal network
-  if [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-internal.network ]]; then
+  if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-internal.network ]]; then
     {
       printf '[Network]\n'
       printf 'NetworkName=%s-internal\n' "$progname"
@@ -157,7 +157,7 @@ update_network_defs() {
   fi
 
   # Create network definition for egress network
-  if [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
+  if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
     {
       printf '[Network]\n'
       printf 'NetworkName=%s-egress\n' "$progname"
@@ -311,6 +311,7 @@ usage() {
 
 agent=$default_agent
 build_only=false
+force_update=false
 reset_overlay=false
 podman_args=()
 # shellcheck disable=2034
@@ -333,20 +334,23 @@ while getopts ":hn:H:CNQSRbcopsrtT" opt; do
          cp -p "$HOME"/.config/containers/systemd/"$progname"-egress.network \
            "$HOME"/.config/containers/systemd/"$progname"-egress.network."$(date +"%Y%m%d-%H%M%S")"
        fi
+       force_update=true
        update_network_defs
-       ;;
-    Q) echo "Updating ~/.config/systemd/user/$progname-squid.service from template"
-       if [[ -e "Updating ~/.config/systemd/user/$progname-squid.service from template" ]]; then
-         cp -p "$HOME"/.config/systemd/user/"$progname"-squid.service \
-           "$HOME"/.config/systemd/user/"$progname"-squid.service."$(date +"%Y%m%d-%H%M%S")"
+       exit ;;
+    Q) echo "Updating squid container definition file from template"
+       if [[ -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
+         cp -p "$HOME"/.config/containers/systemd/"$progname"-squid.container \
+           "$HOME"/.config/containers/systemd/"$progname"-squid.container."$(date +"%Y%m%d-%H%M%S")"
        fi
+       force_update=true
        update_quadlet
-       update_service_files
-       ;;
-    S) echo "Updating ~/.config/$progname/squid.conf from template"
+       systemctl --user restart "$progname"-squid.service
+       exit ;;
+    S) echo "Updating Squid config from template"
        if [[ -e "$HOME"/.config/$progname/squid.conf ]]; then
          cp -p "$HOME"/.config/$progname/squid.conf "$HOME"/.config/$progname/squid.conf."$(date +"%Y%m%d-%H%M%S")"
        fi
+       force_update=true
        update_squid_conf
        exit ;;
     R) reset_overlay=true ;;
@@ -383,25 +387,48 @@ fi
 
 # Set up workspace directory (create if necessary)
 workspace=$PWD
+create_workspace=false
 if (( ! dashdash && $# > 0 )); then
-  if [[ ! -d "$1" ]]; then
-    echo "Creating workspace $1" >&2
-    if ! mkdir -p "$1"; then
-      exit 1
-    fi
-    if [[ ! -d "$1" ]]; then
-      echo "Error: Could not create workspace $1" >&2
-      exit 1
-    fi
-  fi
-  workspace=$(realpath -- "$1") || exit 1
+  workspace=$(realpath -m -- "$1") || exit 1
+  [[ ! -d "$workspace" ]] && create_workspace=true
   shift
   [[ "$1" == -- ]] && shift
 fi
+workspace=$(realpath -m -- "$workspace") || exit 1
 
-if [[ "$workspace" == "$(realpath -- "$HOME")" ]]; then
-  read -rp "Warning: The workspace is $HOME; if this is intentional, enter 'yes' in all caps: "
-  [[ "$REPLY" != "YES" ]] && exit 1
+# if [[ "$workspace" == "$(realpath -- "$HOME")" ]]; then
+#   read -rp "Warning: The workspace is $HOME; if this is intentional, enter 'yes' in all caps: "
+#   [[ "$REPLY" != "YES" ]] && exit 1
+
+# Don't let agent rewrite trusted files
+check_mount_path() {
+  local path=$1 label=$2 real_home protected
+  real_home=$(realpath -- "$HOME")
+  if [[ "$path" == / ]]; then
+    echo "Error: $label cannot be /" >&2
+    exit 1
+  fi
+  if [[ "$path" == "$real_home" || "$real_home" == "$path"/* ]]; then
+    read -rp "Warning: The $label ($path) is or contains $HOME; if this is intentional, enter 'yes' in all caps: "
+    [[ "$REPLY" != "YES" ]] && exit 1
+    return
+  fi
+   # Host configuration that is executed or sourced outside the sandbox
+   for protected in .config .local .ssh .gnupg .bashrc .bash_profile .profile \
+                    .zshrc .zshenv .zprofile .gitconfig .npmrc .docker .kube; do
+     protected=$real_home/$protected
+     if [[ "$path" == "$protected" || "$path" == "$protected"/* ]]; then
+       # Allow the default sandbox home location, nothing else under ~/.local
+       [[ "$label" == "sandbox home" && "$path" == "$real_home/.local/share/$progname/homes/"* ]] && continue
+       echo "Error: $label ($path) is inside $protected, which the host trusts" >&2
+       exit 1
+     fi
+   done
+ }
+ check_mount_path "$workspace" workspace
+ if $create_workspace; then
+   echo "Creating workspace $workspace" >&2
+   mkdir -p -- "$workspace" || exit 1
 fi
 
 check_mount_chars() {
@@ -483,49 +510,64 @@ if ! podman image exists localhost/$progname:latest; then
 fi
 
 # Create directory for sandbox user data
-if [[ "$(realpath -m -- "$sandbox_home")" == "$(realpath -- "$HOME")" ]]; then
-  read -rp "Warning: The sandbox home is $HOME; if this is intentional, enter 'yes' in all caps: "
-  [[ "$REPLY" != "YES" ]] && exit 1
-fi
-
-mkdir -p "$sandbox_home" || exit 1
-sandbox_home=$(realpath -- "$sandbox_home") || exit 1
+sandbox_home=$(realpath -m -- "$sandbox_home") || exit 1
 check_mount_chars "$sandbox_home"
+check_mount_path "$sandbox_home" "sandbox home"
+mkdir -p -- "$sandbox_home" || exit 1
 
-# Set up .bash_profile
-if [[ ! -e "$sandbox_home"/.bash_profile ]]; then
-  podman run --rm "$progname" cat /etc/skel/.bash_profile > "$sandbox_home"/.bash_profile 2>/dev/null
-fi
+# Write stdin to $sandbox_home/$1 unless it already exists.
+# The sandbox can write to $sandbox_home, so never follow a symlink there:
+# a dangling link would otherwise redirect this write onto a host path.
+install_dotfile() {
+  local dest=$sandbox_home/$1 tmp
+  if [[ -L "$dest" ]]; then
+    echo "Warning: $dest is a symlink (created inside the sandbox?); not touching it" >&2
+    cat > /dev/null
+    return 1
+  fi
+  if [[ -e "$dest" ]]; then
+    cat > /dev/null
+    return 0
+  fi
+  tmp=$(mktemp -- "$sandbox_home/.$1.XXXXXX") || return 1
+  cat > "$tmp" && mv -fT -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
+}
 
-# Set up .bash_logout
-if [[ ! -e "$sandbox_home"/.bash_logout ]]; then
-  podman run --rm "$progname" cat /etc/skel/.bash_logout > "$sandbox_home"/.bash_logout 2>/dev/null
-fi
+# Read a file from the image without network or the sandbox mounts
+skel() {
+  podman run --rm --network none "$progname" cat /etc/skel/"$1" 2>/dev/null
+}
+
+# True if the dotfile still needs installing (or is a symlink to warn about)
+needs_dotfile() {
+  [[ -L "$sandbox_home/$1" || ! -e "$sandbox_home/$1" ]]
+}
+
+needs_dotfile .bash_profile && skel .bash_profile | install_dotfile .bash_profile
+needs_dotfile .bash_logout  && skel .bash_logout  | install_dotfile .bash_logout
 
 # Set up .bashrc: start from the image's skeleton, then add meridian startup
-if [[ ! -e "$sandbox_home"/.bashrc ]]; then
-  podman run --rm "$progname" cat /etc/skel/.bashrc > "$sandbox_home"/.bashrc 2>/dev/null
-  sed -E 's/^ {2}//' >> "$sandbox_home"/.bashrc <<'EOF'
-
-  if [[ "$SANDBOX_AGENT" == opencode || "$SANDBOX_AGENT" == bash ]]; then
-    export ANTHROPIC_API_KEY=x
-    export ANTHROPIC_BASE_URL=http://127.0.0.1:3456
-    if ! pgrep -f "node (/usr(/local)?/bin/)?[m]eridian" &>/dev/null; then
-      mkdir -p ~/.cache
-      setsid -f meridian &>~/.cache/meridian.log
-      # Wait for meridian to accept connections
-      for _ in {1..50}; do
-        (exec 3<>/dev/tcp/127.0.0.1/3456) 2>/dev/null && break
-        sleep 0.1
-      done
+needs_dotfile .bashrc && {
+  skel .bashrc
+  sed -E 's/^ {4}//' << 'EOF'
+    if [[ "$SANDBOX_AGENT" == opencode || "$SANDBOX_AGENT" == bash ]]; then
+      export ANTHROPIC_API_KEY=x
+      export ANTHROPIC_BASE_URL=http://127.0.0.1:3456
+      if ! pgrep -f "node (/usr(/local)?/bin/)?[m]eridian" &>/dev/null; then
+        mkdir -p ~/.cache
+        setsid -f meridian &>~/.cache/meridian.log
+        # Wait for meridian to accept connections
+        for _ in {1..50}; do
+          (exec 3<>/dev/tcp/127.0.0.1/3456) 2>/dev/null && break
+          sleep 0.1
+        done
+      fi
     fi
-  fi
 EOF
-fi
+} | install_dotfile .bashrc
 
 # Set up tmux config
-if [[ ! -e "$sandbox_home"/.tmux.conf ]]; then
-  sed -E 's/^ {2}//' > "$sandbox_home"/.tmux.conf <<'EOF'
+needs_dotfile .tmux.conf && sed -E 's/^ {2}//' << 'EOF' | install_dotfile .tmux.conf
   # Short escape time keeps Esc responsive in vim and opencode
   set -s escape-time 10
   set -g mouse on
@@ -537,7 +579,6 @@ if [[ ! -e "$sandbox_home"/.tmux.conf ]]; then
   set -g prefix C-a
   bind C-a send-prefix
 EOF
-fi
 
 cleanup() {
   echo "Cleaning up sandbox..." >&2
@@ -575,6 +616,7 @@ podman run -it --rm \
   --hostname "$sandbox_name" \
   --runtime krun \
   --network "$progname"-internal \
+  --dns none \
   --userns keep-id:uid="$(id -u)",gid="$(id -g)" \
   --cap-drop=all \
   --read-only \
