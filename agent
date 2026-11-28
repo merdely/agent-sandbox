@@ -10,7 +10,6 @@ fi
 ! command -v podman         &>/dev/null && { echo "Error: podman required for this program" ; exit 1 ; }
 ! command -v krun           &>/dev/null && { echo "Error: krun required for this program" ; exit 1 ; }
 ! command -v crun           &>/dev/null && { echo "Error: crun required for this program" ; exit 1 ; }
-! command -v systemd-escape &>/dev/null && { echo "Error: systemd-escape required for this program" ; exit 1 ; }
 ! command -v flock          &>/dev/null && { echo "Error: flock required for this program" ; exit 1 ; }
 if [[ "$(crun --version)" != *LIBKRUN* ]]; then
   echo "Error: crun not compiled with krun support" >&2
@@ -34,16 +33,15 @@ update_quadlet() {
       printf 'Network=%s-internal.network:ip=192.0.2.2\n' "$progname"
       printf 'Network=%s-egress.network\n' "$progname"
       printf 'Volume=%%h/.config/%s/squid.conf:/etc/squid/squid.conf:ro\n' "$progname"
-      printf 'ReadonlyRootFS=true\n'
+      printf 'ReadOnly=true\n'
       printf 'NoNewPrivileges=true\n'
       printf 'DropCapability=ALL\n'
       printf 'AddCapability=SETUID SETGID CHOWN DAC_OVERRIDE\n'
       printf 'Memory=50M\n'
-      printf 'MemorySwap=50M\n'
-      printf 'CpuShares=100\n'
-      printf 'CpuPeriod=10000\n'
-      printf 'PidsLimit=5\n'
-      printf 'SecurityProfile=docker-default\n'
+      printf 'SeccompProfile=/usr/share/containers/seccomp.json\n'
+      printf 'Tmpfs=/run\n'
+      printf 'Tmpfs=/var/log/squid\n'
+      printf 'Tmpfs=/var/spool/squid\n'
       printf '\n'
       printf '[Service]\n'
       printf 'Restart=on-failure\n'
@@ -73,7 +71,7 @@ update_service_files() {
 update_squid_conf() {
   if $force_update || [[ ! -e "$HOME"/.config/"$progname"/squid.conf ]]; then
     # squid.conf contents
-    cat <<EOF > "$HOME"/.config/"$progname"/squid.conf
+    cat <<'EOF' > "$HOME"/.config/"$progname"/squid.conf
     # Add additional acls here (domains + subdomains must have leading dot)
     # acl agent_https_allowed dstdomain -n SITE
     # acl agent_https_allowed dstdomain -n .DOMAIN
@@ -336,6 +334,8 @@ while getopts ":hn:H:CNQSRbcopsrtT" opt; do
        fi
        force_update=true
        update_network_defs
+       update_service_files
+       systemctl --user restart "$progname"-{egress,internal}-network.service
        exit ;;
     Q) echo "Updating squid container definition file from template"
        if [[ -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
@@ -396,10 +396,6 @@ if (( ! dashdash && $# > 0 )); then
 fi
 workspace=$(realpath -m -- "$workspace") || exit 1
 
-# if [[ "$workspace" == "$(realpath -- "$HOME")" ]]; then
-#   read -rp "Warning: The workspace is $HOME; if this is intentional, enter 'yes' in all caps: "
-#   [[ "$REPLY" != "YES" ]] && exit 1
-
 # Don't let agent rewrite trusted files
 check_mount_path() {
   local path=$1 label=$2 real_home protected
@@ -413,23 +409,18 @@ check_mount_path() {
     [[ "$REPLY" != "YES" ]] && exit 1
     return
   fi
-   # Host configuration that is executed or sourced outside the sandbox
-   for protected in .config .local .ssh .gnupg .bashrc .bash_profile .profile \
-                    .zshrc .zshenv .zprofile .gitconfig .npmrc .docker .kube; do
-     protected=$real_home/$protected
-     if [[ "$path" == "$protected" || "$path" == "$protected"/* ]]; then
-       # Allow the default sandbox home location, nothing else under ~/.local
-       [[ "$label" == "sandbox home" && "$path" == "$real_home/.local/share/$progname/homes/"* ]] && continue
-       echo "Error: $label ($path) is inside $protected, which the host trusts" >&2
-       exit 1
-     fi
-   done
- }
- check_mount_path "$workspace" workspace
- if $create_workspace; then
-   echo "Creating workspace $workspace" >&2
-   mkdir -p -- "$workspace" || exit 1
-fi
+  # Host configuration that is executed or sourced outside the sandbox
+  for protected in .config .local .ssh .gnupg .bashrc .bash_profile .profile \
+                   .zshrc .zshenv .zprofile .gitconfig .npmrc .docker .kube; do
+    protected=$real_home/$protected
+    if [[ "$path" == "$protected" || "$path" == "$protected"/* ]]; then
+      # Allow the default sandbox home location, nothing else under ~/.local
+      [[ "$label" == "sandbox home" && "$path" == "$real_home/.local/share/$progname/homes/"* ]] && continue
+      echo "Error: $label ($path) is inside $protected, which the host trusts" >&2
+      exit 1
+    fi
+  done
+}
 
 check_mount_chars() {
   if [[ "$1" == *[:,]* ]]; then
@@ -438,10 +429,16 @@ check_mount_chars() {
   fi
 }
 
+check_mount_path "$workspace" workspace
 check_mount_chars "$workspace"
+if $create_workspace; then
+  echo "Creating workspace $workspace" >&2
+  mkdir -p -- "$workspace" || exit 1
+fi
 
 # Setup persistent upper-layer for workspace
-ws_key=$(systemd-escape --path -- "$workspace")
+ws_key=$(printf '%s' "$workspace" | sha256sum | cut -c1-16)-${workspace##*/}
+ws_key=${ws_key//[^A-Za-z0-9._-]/_}
 overlay_dir=$HOME/.local/share/$progname/workspaces/$ws_key
 overlay_lock_file=$overlay_dir/lock
 
@@ -458,7 +455,7 @@ if $reset_overlay && [[ -d "$overlay_dir" ]]; then
   fi
   echo "Discarded the saved overlay for $workspace" >&2
 fi
-mkdir -p -- "$overlay_dir"/{upper,work}
+mkdir -p -- "$overlay_dir"/{upper,work} || exit 1
 
 # Verify $agent is in supported agents list
 if [[ " ${agents[*]} " != *" $agent "* ]]; then
@@ -512,6 +509,11 @@ fi
 # Create directory for sandbox user data
 sandbox_home=$(realpath -m -- "$sandbox_home") || exit 1
 check_mount_chars "$sandbox_home"
+# Overlap check
+if [[ "$sandbox_home" == "$workspace" || "$sandbox_home" == "$workspace"/* || "$workspace" == "$sandbox_home"/* ]]; then
+  echo "Error: the sandbox home and the workspace must not overlap" >&2; exit 1
+fi
+
 check_mount_path "$sandbox_home" "sandbox home"
 mkdir -p -- "$sandbox_home" || exit 1
 
@@ -586,7 +588,9 @@ cleanup() {
   podman rm "$sandbox_name" 2>/dev/null || true
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 cmd=(bash -ic 'exec "$@"' bash "$agent" "$@")
 if [[ "$use_tmux" == true ]]; then
