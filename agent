@@ -74,54 +74,61 @@ update_squid_conf() {
   if [[ ! -e "$HOME"/.config/"$progname"/squid.conf ]]; then
     # squid.conf contents
     cat <<EOF > "$HOME"/.config/"$progname"/squid.conf
-    acl agent_https_allowed dstdomain api.anthropic.com
-    acl agent_https_allowed dstdomain bridge.claudeusercontent.com
-    acl agent_https_allowed dstdomain claude.com
-    acl agent_https_allowed dstdomain code.claude.com
-    acl agent_https_allowed dstdomain downloads.claude.ai
-    acl agent_https_allowed dstdomain mcp-proxy.anthropic.com
-    acl agent_https_allowed dstdomain platform.claude.com
-    acl agent_https_allowed dstdomain models.dev
-    acl agent_https_allowed dstdomain .opencode.ai
-    acl agent_https_allowed dstdomain pi.dev
-    acl agent_https_allowed dstdomain registry.npmjs.org
-    acl agent_https_allowed dstdomain archive.ubuntu.com
-    acl agent_https_allowed dstdomain download.docker.com
+    # Add additional acls here (domains + subdomains must have leading dot)
+    # acl agent_https_allowed dstdomain -n SITE
+    # acl agent_https_allowed dstdomain -n .DOMAIN
+
+    acl agent_https_allowed dstdomain -n api.anthropic.com
+    acl agent_https_allowed dstdomain -n bridge.claudeusercontent.com
+    acl agent_https_allowed dstdomain -n claude.com
+    acl agent_https_allowed dstdomain -n code.claude.com
+    acl agent_https_allowed dstdomain -n downloads.claude.ai
+    acl agent_https_allowed dstdomain -n mcp-proxy.anthropic.com
+    acl agent_https_allowed dstdomain -n platform.claude.com
+    acl agent_https_allowed dstdomain -n models.dev
+    acl agent_https_allowed dstdomain -n .opencode.ai
+    acl agent_https_allowed dstdomain -n pi.dev
     
-    # acl agent_https_allowed dstdomain api.github.com
-    # acl agent_https_allowed dstdomain github.com
+    # acl agent_https_allowed dstdomain -n raw.githubusercontent.com
+    # acl agent_https_allowed dstdomain -n api.github.com
+    # acl agent_https_allowed dstdomain -n github.com
+    # acl agent_https_allowed dstdomain -n archive.ubuntu.com
+    # acl agent_https_allowed dstdomain -n download.docker.com
+    # acl agent_https_allowed dstdomain -n registry.npmjs.org
+
+    # Added sites/domains here:
 
     acl agent_src src 192.0.2.0/24
-    acl SSL_ports port 443
+    acl Allowed_Ports port 443
     acl CONNECT method CONNECT
+    acl to_ip_literal url_regex -i ^\[?[0-9a-f.:]+\]?:[0-9]+$
+
+    # Set up for connections to local llama-server
+    # acl agent_llama_host dstdomain -n host.containers.internal
+    # acl agent_llama_port port 9931
 
     # Block all traffic except from internal network
     http_access deny !agent_src
+
+    # Allow connections to local llama-server (plain HTTP or CONNECTION)
+    # http_access allow agent_llama_host agent_llama_port
+
+    http_access deny !CONNECT
     # Block non-HTTPS CONNECT requests
-    http_access deny CONNECT !SSL_ports
+    http_access deny CONNECT !Allowed_Ports
+    http_access deny CONNECT to_ip_literal
     # Allow HTTPS CONNECT only to explicitly allowed domains
     http_access allow CONNECT agent_https_allowed
     # Block everything else
     http_access deny all
 
-    # =============================================================================
-    # Additional hardening options
-    # =============================================================================
-    # Reject suspicious user agents
-    # http_access deny _SHOULD_RETRY
-    # http_access deny badreferer
-
-    # Disable dangerous features
-    http_access deny CONNECT !SSL_ports
-    
-    # Enable logging for audit trail (optional, uncomment if needed)
-    # access_log /var/log/squid/access.log
-    # cache_log /var/log/squid/cache.log
+    # Audit log
+    access_log stdio:/dev/stdout
+    cache_log /dev/stderr
 
     # Performance and resource limits
-    cache_mem 128MB
-    maximum_object_size_in_memory 8 MB
     cache_mem 50MB
+    maximum_object_size_in_memory 8 MB
 
     # Basic settings
     http_port 3128
