@@ -537,7 +537,7 @@ exec podman run -it --rm \
   --pids-limit=50 \
   --tmpfs /tmp:rw,noexec,nosuid,size=100m \
   --tmpfs /var/tmp:rw,noexec,nosuid,size=100m \
-  -v "$workspace":/workspace \
+  -v "$workspace":/workspace:O \
   -v "$sandbox_home":/home/node \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
