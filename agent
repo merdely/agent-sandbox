@@ -7,9 +7,11 @@ if [[ -e $HOME/.config/containers/storage.conf ]]; then
 fi
 
 # Check prerequisites
-! command -v podman &>/dev/null && { echo "Error: podman required for this program" ; exit 1 ; }
-! command -v krun   &>/dev/null && { echo "Error: krun required for this program" ; exit 1 ; }
-! command -v crun   &>/dev/null && { echo "Error: crun required for this program" ; exit 1 ; }
+! command -v podman         &>/dev/null && { echo "Error: podman required for this program" ; exit 1 ; }
+! command -v krun           &>/dev/null && { echo "Error: krun required for this program" ; exit 1 ; }
+! command -v crun           &>/dev/null && { echo "Error: crun required for this program" ; exit 1 ; }
+! command -v systemd-escape &>/dev/null && { echo "Error: systemd-escape required for this program" ; exit 1 ; }
+! command -v flock          &>/dev/null && { echo "Error: flock required for this program" ; exit 1 ; }
 if [[ "$(crun --version)" != *LIBKRUN* ]]; then
   echo "Error: crun not compiled with krun support" >&2
   exit 1
@@ -286,6 +288,7 @@ usage() {
   echo "  -N      : (re-)install network definition files from template"
   echo "  -Q      : (re-)install quadlet/service file from template"
   echo "  -S      : (re-)install squid config file from template"
+  echo "  -R      : discard agent's saved changes to workspace"
   echo "  -b      : (re-)build the container"
   echo "  -c      : run with claude"
   echo "  -o      : run with opencode"
@@ -301,13 +304,13 @@ usage() {
 
 agent=$default_agent
 build_only=false
+reset_overlay=false
 podman_args=()
 # shellcheck disable=2034
-while getopts ":hn:H:CNQSbcopsrtT" opt; do
+while getopts ":hn:H:CNQSRbcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ;;
     H) sandbox_home=$OPTARG ;;
-    b) build_only=true ;;
     C) echo "Updating ~/.config/$progname/Containerfile from template"
        if [[ -e "$HOME"/.config/"$progname"/Containerfile ]]; then
          cp -p "$HOME"/.config/"$progname"/Containerfile "$HOME"/.config/"$progname"/Containerfile."$(date +"%Y%m%d-%H%M%S")"
@@ -339,6 +342,8 @@ while getopts ":hn:H:CNQSbcopsrtT" opt; do
        fi
        update_squid_conf
        exit ;;
+    R) reset_overlay=true ;;
+    b) build_only=true ;;
     c) agent=claude ;;
     o) agent=opencode ;;
     p) agent=pi ;;
@@ -392,6 +397,35 @@ if [[ "$workspace" == "$(realpath -- "$HOME")" ]]; then
   [[ "$REPLY" != "YES" ]] && exit 1
 fi
 
+check_mount_chars() {
+  if [[ "$1" == *[:,]* ]]; then
+    echo "Error: Podman cannot mount $1 with ':' or ',' in it" >&2
+    exit 1
+  fi
+}
+
+check_mount_chars "$workspace"
+
+# Setup persistent upper-layer for workspace
+ws_key=$(systemd-escape --path -- "$workspace")
+overlay_dir=$HOME/.local/share/$progname/workspaces/$ws_key
+overlay_lock_file=$overlay_dir/lock
+
+# Remove files in overlay upper/work to use updated base layer
+if $reset_overlay && [[ -d "$overlay_dir" ]]; then
+  echo "Discarding all of the agent's unsaved changes to $workspace"
+  echo "Export anything you want to keep first"
+  read -rp "Proceed? [y/N] "
+  [[ "$REPLY" != [yY]* ]] && exit 1
+  if ! flock -n -o "$overlay_lock_file" \
+      podman unshare rm -rf -- "$overlay_dir"/{upper,work}; then
+    echo "Error: Could not reset $overlay_dir (is sandbox still using $workspace?)" >&2
+    exit 1
+  fi
+  echo "Discarded the saved overlay for $workspace" >&2
+fi
+mkdir -p -- "$overlay_dir"/{upper,work}
+
 # Verify $agent is in supported agents list
 if [[ " ${agents[*]} " != *" $agent "* ]]; then
   echo "Error: Agent must be one of ${agents[*]}" >&2
@@ -442,13 +476,14 @@ if ! podman image exists localhost/$progname:latest; then
 fi
 
 # Create directory for sandbox user data
-if [[ "$(realpath -- "$sandbox_home")" == "$(realpath -- "$HOME")" ]]; then
+if [[ "$(realpath -m -- "$sandbox_home")" == "$(realpath -- "$HOME")" ]]; then
   read -rp "Warning: The sandbox home is $HOME; if this is intentional, enter 'yes' in all caps: "
   [[ "$REPLY" != "YES" ]] && exit 1
 fi
 
 mkdir -p "$sandbox_home" || exit 1
 sandbox_home=$(realpath -- "$sandbox_home") || exit 1
+check_mount_chars "$sandbox_home"
 
 # Set up .bash_profile
 if [[ ! -e "$sandbox_home"/.bash_profile ]]; then
@@ -518,10 +553,17 @@ while podman container exists "$sandbox_name" &>/dev/null; do
   sandbox_name=$sandbox_name_base-$RANDOM
 done
 
+# Lock overlay_dir
+exec {overlay_lock}>"$overlay_lock_file"
+if ! flock -n "$overlay_lock"; then
+  echo "Error: Another sandbox is already using $workspace" >&2
+  exit 1
+fi
+
 # These aren't working for now
   # --security-opt apparmor=default \
   # --security-opt seccomp=default \
-exec podman run -it --rm \
+podman run -it --rm \
   --name "$sandbox_name" \
   --hostname "$sandbox_name" \
   --runtime krun \
@@ -537,8 +579,8 @@ exec podman run -it --rm \
   --pids-limit=50 \
   --tmpfs /tmp:rw,noexec,nosuid,size=100m \
   --tmpfs /var/tmp:rw,noexec,nosuid,size=100m \
-  -v "$workspace":/workspace:O \
-  -v "$sandbox_home":/home/node \
+  -v "$workspace:/workspace:O,upperdir=$overlay_dir/upper,workdir=$overlay_dir/work" \
+  -v "$sandbox_home:/home/node" \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
   -e TERM=xterm-256color \
@@ -549,5 +591,5 @@ exec podman run -it --rm \
   -e no_proxy=localhost,127.0.0.1 \
   -e NODE_USE_ENV_PROXY=1 \
   "${podman_args[@]}" \
-  "$progname" "${cmd[@]}"
+  "$progname" "${cmd[@]}" {overlay_lock}>&-
 
