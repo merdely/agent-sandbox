@@ -16,8 +16,6 @@ if [[ "$(crun --version)" != *LIBKRUN* ]]; then
   exit 1
 fi
 
-# TODO: Add ability to update tmux.conf and .bashrc with -T and -B
-
 update_quadlet() {
   if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
     {
@@ -76,13 +74,13 @@ update_squid_conf() {
     # acl agent_https_allowed dstdomain -n SITE
     # acl agent_https_allowed dstdomain -n .DOMAIN
 
-    acl agent_https_allowed dstdomain -n api.anthropic.com
-    acl agent_https_allowed dstdomain -n bridge.claudeusercontent.com
-    acl agent_https_allowed dstdomain -n claude.com
-    acl agent_https_allowed dstdomain -n code.claude.com
-    acl agent_https_allowed dstdomain -n downloads.claude.ai
-    acl agent_https_allowed dstdomain -n mcp-proxy.anthropic.com
-    acl agent_https_allowed dstdomain -n platform.claude.com
+    # acl agent_https_allowed dstdomain -n api.anthropic.com
+    # acl agent_https_allowed dstdomain -n bridge.claudeusercontent.com
+    # acl agent_https_allowed dstdomain -n claude.com
+    # acl agent_https_allowed dstdomain -n code.claude.com
+    # acl agent_https_allowed dstdomain -n downloads.claude.ai
+    # acl agent_https_allowed dstdomain -n mcp-proxy.anthropic.com
+    # acl agent_https_allowed dstdomain -n platform.claude.com
     acl agent_https_allowed dstdomain -n models.dev
     acl agent_https_allowed dstdomain -n .opencode.ai
     acl agent_https_allowed dstdomain -n pi.dev
@@ -150,6 +148,7 @@ update_network_defs() {
       printf '[Network]\n'
       printf 'NetworkName=%s-internal\n' "$progname"
       printf 'Subnet=192.0.2.0/24\n'
+      printf 'IPRange=192.0.2.128/25\n'
       printf 'Internal=true\n'
     } > "$HOME"/.config/containers/systemd/"$progname"-internal.network
   fi
@@ -269,6 +268,380 @@ use_tmux=true
 # If AGENT_CONTAINER_BASE not in environment, use archlinux
 : "${AGENT_CONTAINER_BASE:=archlinux}"
 
+# Credential gateway settings (override in ~/.config/$progname/config)
+gateway_bao_addr=                                     # https://vault.example.com
+gateway_bao_cacert=                                   # host path to a PEM, if privately signed
+gateway_anthropic_secret=secret/data/agent-sandbox/anthropic
+gateway_secret_field=api_key
+gateway_llama_upstream=                               # http://host:port; empty disables
+gateway_llama_secret=secret/data/agent-sandbox/llama
+gateway_llama_model=local
+
+# =============================================================================
+# Credential gateway
+#
+# The sandbox never holds an API key. Agents talk plain HTTP to the gateway
+# container on the internal network with a placeholder credential; the
+# gateway strips it, adds the real key and forwards to the upstream over
+# HTTPS. OpenBao Agent (auto-auth with AppRole) fetches the keys from
+# OpenBao and renders them into Caddy's config, which Caddy reloads when
+# it changes. Neither the OpenBao token nor the keys enter the sandbox,
+# and the sandbox cannot reach OpenBao at all.
+# =============================================================================
+
+gateway_ip=192.0.2.3
+gateway_port=8080
+gateway_dir=$HOME/.config/$progname/gateway
+
+# Refuse a gateway configuration that is missing or malformed. These values
+# end up in generated config files, so they are checked strictly.
+check_gateway_config() {
+  local ok=true
+  if [[ ! "$gateway_bao_addr" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
+    echo "Error: gateway_bao_addr must be set to https://host[:port] in ~/.config/$progname/config" >&2
+    ok=false
+  fi
+  if [[ ! "$gateway_anthropic_secret" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$ ]]; then
+    echo "Error: gateway_anthropic_secret is not a valid OpenBao path: '$gateway_anthropic_secret'" >&2
+    ok=false
+  fi
+  if [[ ! "$gateway_secret_field" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "Error: gateway_secret_field is not a valid field name: '$gateway_secret_field'" >&2
+    ok=false
+  fi
+  if [[ -n "$gateway_llama_upstream" ]]; then
+    if [[ ! "$gateway_llama_upstream" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
+      echo "Error: gateway_llama_upstream must be http(s)://host[:port] with no path: '$gateway_llama_upstream'" >&2
+      ok=false
+    fi
+    if [[ ! "$gateway_llama_secret" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$ ]]; then
+      echo "Error: gateway_llama_secret is not a valid OpenBao path: '$gateway_llama_secret'" >&2
+      ok=false
+    fi
+    if [[ ! "$gateway_llama_model" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
+      echo "Error: gateway_llama_model is not a valid model id: '$gateway_llama_model'" >&2
+      ok=false
+    fi
+  fi
+  if [[ -n "$gateway_bao_cacert" && ! -r "$gateway_bao_cacert" ]]; then
+    echo "Error: gateway_bao_cacert '$gateway_bao_cacert' is not readable" >&2
+    ok=false
+  fi
+  local f
+  for f in role_id secret_id; do
+    if [[ ! -s "$gateway_dir/etc/approle/$f" ]]; then
+      echo "Error: missing $gateway_dir/etc/approle/$f (see README: Credential gateway)" >&2
+      ok=false
+    fi
+  done
+  $ok
+}
+
+# Secret reference in OpenBao Agent's template language (KV version 2)
+bao_secret_ref() {
+  printf '{{ with secret "%s" }}{{ .Data.data.%s | trimSpace }}{{ end }}' "$1" "$gateway_secret_field"
+}
+
+# Generate the gateway's build context and runtime configuration
+update_gateway_files() {
+  mkdir -p -- "$gateway_dir"/build "$gateway_dir"/etc/approle || exit 1
+  chmod 700 -- "$gateway_dir"/etc/approle
+
+  # --- Image: Caddy plus the bao binary from the OpenBao image ---
+  sed -E 's/^ {4}//' > "$gateway_dir"/build/Containerfile <<'EOF'
+    ARG OPENBAO_IMAGE=quay.io/openbao/openbao:latest
+    ARG CADDY_IMAGE=docker.io/library/caddy:2-alpine
+    FROM ${OPENBAO_IMAGE} AS bao
+    FROM ${CADDY_IMAGE}
+    COPY --from=bao /usr/bin/bao /usr/local/bin/bao
+    COPY entrypoint.sh /usr/local/bin/gateway-entrypoint
+    # Fails the build early if the bao binary does not run on this base
+    RUN chmod 755 /usr/local/bin/gateway-entrypoint && bao version
+    ENTRYPOINT ["/usr/local/bin/gateway-entrypoint"]
+    CMD []
+EOF
+
+  sed -E 's/^ {4}//' > "$gateway_dir"/build/entrypoint.sh <<'EOF'
+    #!/bin/sh
+    # OpenBao Agent fetches the API keys and renders Caddy's config;
+    # Caddy serves it and reloads (--watch) whenever the agent re-renders.
+    # If either process dies, exit so systemd restarts the container.
+    set -u
+    bao_pid=
+    caddy_pid=
+    stop() { kill $bao_pid $caddy_pid 2>/dev/null; exit 0; }
+    trap stop TERM INT
+
+    bao agent -config=/etc/gateway/agent.hcl &
+    bao_pid=$!
+
+    i=0
+    while [ ! -s /run/gateway/Caddyfile ]; do
+      if ! kill -0 "$bao_pid" 2>/dev/null; then
+        echo "gateway: bao agent exited before rendering the config" >&2
+        exit 1
+      fi
+      i=$((i + 1))
+      if [ "$i" -gt 600 ]; then
+        echo "gateway: timed out waiting for secrets from OpenBao" >&2
+        exit 1
+      fi
+      sleep 0.1
+    done
+
+    caddy run --config /run/gateway/Caddyfile --adapter caddyfile --watch &
+    caddy_pid=$!
+
+    while kill -0 "$bao_pid" 2>/dev/null && kill -0 "$caddy_pid" 2>/dev/null; do
+      sleep 2
+    done
+    echo "gateway: bao agent or caddy exited; stopping" >&2
+    kill $bao_pid $caddy_pid 2>/dev/null
+    exit 1
+EOF
+
+  # --- OpenBao Agent: AppRole login, render the Caddyfile template ---
+  # The address and CA come from BAO_ADDR / BAO_CACERT (set in the quadlet).
+  # No sink: the token stays in the agent's memory.
+  sed -E 's/^ {4}//' > "$gateway_dir"/etc/agent.hcl <<'EOF'
+    auto_auth {
+      method "approle" {
+        mount_path = "auth/approle"
+        config = {
+          role_id_file_path                   = "/etc/gateway/approle/role_id"
+          secret_id_file_path                 = "/etc/gateway/approle/secret_id"
+          remove_secret_id_file_after_reading = false
+        }
+      }
+    }
+
+    template_config {
+      exit_on_retry_failure         = true
+      static_secret_render_interval = "5m"
+    }
+
+    template {
+      source               = "/etc/gateway/Caddyfile.tmpl"
+      destination          = "/run/gateway/Caddyfile"
+      perms                = "0600"
+      error_on_missing_key = true
+    }
+EOF
+
+  # --- Caddyfile template. {{ ... }} is filled in by OpenBao Agent;
+  # single-brace {placeholders} are Caddy's own. Snippets come first so
+  # they are defined before the site block imports them. ---
+  {
+    sed -E 's/^ {6}//' <<EOF
+      # Generated by $progname; regenerated on every gateway update.
+      {
+       auto_https off
+       admin localhost:2019
+      }
+
+      (anthropic) {
+       uri strip_prefix /anthropic
+       reverse_proxy https://api.anthropic.com {
+           header_up Host {upstream_hostport}
+           header_up -Authorization
+           header_up X-Api-Key "$(bao_secret_ref "$gateway_anthropic_secret")"
+           # Stream server-sent events without buffering
+           flush_interval -1
+       }
+      }
+EOF
+    if [[ -n "$gateway_llama_upstream" ]]; then
+      sed -E 's/^ {6}//' <<EOF
+
+      (llama) {
+       uri strip_prefix /llama
+       reverse_proxy $gateway_llama_upstream {
+           header_up Host {upstream_hostport}
+           header_up -X-Api-Key
+           header_up Authorization "Bearer $(bao_secret_ref "$gateway_llama_secret")"
+           flush_interval -1
+       }
+      }
+EOF
+    fi
+    sed -E 's/^ {6}//' <<EOF
+
+      http://:$gateway_port {
+       # Listen only on the internal (sandbox) network
+       bind $gateway_ip
+       log
+
+       # --- Anthropic: only the endpoints Claude Code and the SDKs use ---
+       @anthropic_post {
+           method POST
+           path /anthropic/v1/messages /anthropic/v1/messages/count_tokens
+       }
+       @anthropic_get {
+           method GET
+           path /anthropic/v1/models /anthropic/v1/models/*
+       }
+       handle @anthropic_post {
+           import anthropic
+       }
+       handle @anthropic_get {
+           import anthropic
+       }
+EOF
+    if [[ -n "$gateway_llama_upstream" ]]; then
+      sed -E 's/^ {6}//' <<EOF
+
+       # --- llama-server: inference endpoints only (no /slots, /props, ...) ---
+       @llama_post {
+           method POST
+           path /llama/v1/chat/completions /llama/v1/completions /llama/v1/embeddings /llama/v1/messages /llama/v1/messages/count_tokens
+       }
+       @llama_get {
+           method GET
+           path /llama/v1/models /llama/health
+       }
+       handle @llama_post {
+           import llama
+       }
+       handle @llama_get {
+           import llama
+       }
+EOF
+    fi
+    sed -E 's/^ {6}//' <<EOF
+
+       handle {
+           respond "blocked by $progname gateway" 403
+       }
+      }
+EOF
+  } > "$gateway_dir"/etc/Caddyfile.tmpl
+
+  # CA for a privately signed OpenBao server
+  rm -f -- "$gateway_dir"/etc/ca.pem
+  if [[ -n "$gateway_bao_cacert" ]]; then
+    cp -- "$gateway_bao_cacert" "$gateway_dir"/etc/ca.pem || exit 1
+  fi
+}
+
+update_gateway_quadlet() {
+  {
+    printf '[Unit]\n'
+    printf 'Description=Credential gateway for %s sandboxes\n' "$progname"
+    printf 'After=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf 'Requires=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf '\n'
+    printf '[Container]\n'
+    printf 'ContainerName=%s-gateway\n' "$progname"
+    printf 'Image=localhost/%s-gateway:latest\n' "$progname"
+    printf 'Network=%s-internal.network:ip=%s\n' "$progname" "$gateway_ip"
+    printf 'Network=%s-egress.network\n' "$progname"
+    printf 'Volume=%%h/.config/%s/gateway/etc:/etc/gateway:ro\n' "$progname"
+    printf 'Environment=BAO_ADDR=%s\n' "$gateway_bao_addr"
+    printf 'Environment=VAULT_ADDR=%s\n' "$gateway_bao_addr"
+    if [[ -n "$gateway_bao_cacert" ]]; then
+      printf 'Environment=BAO_CACERT=/etc/gateway/ca.pem\n'
+      printf 'Environment=VAULT_CACERT=/etc/gateway/ca.pem\n'
+    fi
+    printf 'Tmpfs=/run/gateway:rw,size=1m,mode=0700\n'
+    printf 'Tmpfs=/data:rw,size=10m\n'
+    printf 'Tmpfs=/config:rw,size=10m\n'
+    printf 'ReadOnly=true\n'
+    printf 'NoNewPrivileges=true\n'
+    printf 'DropCapability=ALL\n'
+    printf 'Memory=128M\n'
+    printf '\n'
+    printf '[Service]\n'
+    printf 'Restart=on-failure\n'
+    printf 'RestartSec=10\n'
+    printf 'TimeoutStartSec=300\n'
+    printf 'TimeoutStopSec=30\n'
+    printf '\n'
+    printf '[Install]\n'
+    printf 'WantedBy=default.target\n'
+  } > "$HOME"/.config/containers/systemd/"$progname"-gateway.container
+}
+
+build_gateway() {
+  podman build --pull=always -t localhost/"$progname"-gateway:latest "$gateway_dir"/build
+}
+
+# Wait until OpenBao Agent has rendered the config (i.e. the keys arrived)
+wait_for_gateway() {
+  local _
+  for _ in {1..60}; do
+    if podman exec "$progname"-gateway test -s /run/gateway/Caddyfile &>/dev/null; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  echo "Error: the credential gateway did not come up. Check:" >&2
+  echo "  journalctl --user -u $progname-gateway -n 50" >&2
+  return 1
+}
+
+# Agent configuration inside the sandbox: endpoints and placeholders only.
+# Host-generated and mounted read-only, so the agent cannot repoint them.
+update_vm_config() {
+  local base=http://$gateway_ip:$gateway_port
+  mkdir -p -- "$HOME"/.config/"$progname"/claude-managed "$HOME"/.config/"$progname"/vm-config || exit 1
+
+  # Claude Code managed settings (/etc/claude-code): highest precedence,
+  # cannot be overridden from user or project settings. allowedProviders
+  # makes Claude Code refuse any other endpoint (v2.1.285+).
+  cat > "$HOME"/.config/"$progname"/claude-managed/managed-settings.json <<EOF
+{
+  "apiKeyHelper": "echo agent-sandbox-placeholder",
+  "allowedProviders": ["customEndpoint"],
+  "env": {
+    "ANTHROPIC_BASE_URL": "$base/anthropic",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+EOF
+
+  # opencode (OPENCODE_CONFIG points here)
+  {
+    printf '{\n'
+    printf '  "$schema": "https://opencode.ai/config.json",\n'
+    printf '  "share": "disabled",\n'
+    printf '  "provider": {\n'
+    printf '    "anthropic": {\n'
+    printf '      "options": { "baseURL": "%s/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n' "$base"
+    if [[ -n "$gateway_llama_upstream" ]]; then
+      printf '    },\n'
+      printf '    "llama": {\n'
+      printf '      "npm": "@ai-sdk/openai-compatible",\n'
+      printf '      "name": "llama-server",\n'
+      printf '      "options": { "baseURL": "%s/llama/v1", "apiKey": "agent-sandbox-placeholder" },\n' "$base"
+      printf '      "models": { "%s": { "name": "%s" } }\n' "$gateway_llama_model" "$gateway_llama_model"
+    fi
+    printf '    }\n'
+    printf '  }\n'
+    printf '}\n'
+  } > "$HOME"/.config/"$progname"/vm-config/opencode.json
+}
+
+# Set up (if needed) and start the gateway; $1=force regenerates everything
+ensure_gateway() {
+  local force=${1:-}
+  check_gateway_config || exit 1
+  if [[ -z "$force" &&
+        "$(podman container inspect -f '{{.State.Running}}' "$progname"-gateway 2>/dev/null)" == true ]]; then
+    return 0
+  fi
+  mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
+  update_gateway_files
+  if [[ -n "$force" ]] || ! podman image exists localhost/"$progname"-gateway:latest; then
+    build_gateway || { echo "Error: could not build the gateway image" >&2; exit 1; }
+  fi
+  update_gateway_quadlet
+  /usr/lib/systemd/system-generators/podman-system-generator --user "$HOME"/.config/systemd/user
+  systemctl --user daemon-reload
+  systemctl --user enable "$progname"-gateway.service 2>/dev/null
+  systemctl --user restart "$progname"-gateway.service
+  wait_for_gateway || exit 1
+}
+
 # shellcheck disable=1090
 [[ -r "$HOME"/.config/"$progname"/config ]] && source "$HOME"/.config/"$progname"/config
 
@@ -294,6 +667,7 @@ usage() {
   echo "  -Q      : (re-)install quadlet/service file from template"
   echo "  -S      : (re-)install squid config file from template"
   echo "  -R      : discard agent's saved changes to workspace"
+  echo "  -G      : regenerate, rebuild, and restart credential gateway"
   echo "  -b      : (re-)build the container"
   echo "  -c      : run with claude"
   echo "  -o      : run with opencode"
@@ -311,9 +685,10 @@ agent=$default_agent
 build_only=false
 force_update=false
 reset_overlay=false
+gateway_update=false
 podman_args=()
 # shellcheck disable=2034
-while getopts ":hn:H:CNQSRbcopsrtT" opt; do
+while getopts ":hn:H:CNQSRGbcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ;;
     H) sandbox_home=$OPTARG ;;
@@ -354,6 +729,7 @@ while getopts ":hn:H:CNQSRbcopsrtT" opt; do
        update_squid_conf
        exit ;;
     R) reset_overlay=true ;;
+    G) gateway_update=true ;;
     b) build_only=true ;;
     c) agent=claude ;;
     o) agent=opencode ;;
@@ -382,6 +758,15 @@ fi
 # Build the container and exit with -b
 if $build_only; then
   build_container
+  exit
+fi
+
+# Regenerate and restart the credential gateway with -G
+if $gateway_update; then
+  mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
+  update_network_defs
+  ensure_gateway force
+  echo "Credential gateway updated and running" >&2
   exit
 fi
 
@@ -465,7 +850,7 @@ fi
 
 # Verify podman networks exist
 if ! podman network exists "$progname"-internal; then
-  podman network create --internal --subnet 192.0.2.0/24 "$progname"-internal | grep -v "$progname"-internal
+  podman network create --internal --subnet 192.0.2.0/24 --ip-range 192.0.2.128/25 "$progname"-internal | grep -v "$progname"-internal
 fi
 if ! podman network exists "$progname"-egress; then
   podman network create "$progname"-egress | grep -v "$progname"-egress
@@ -496,6 +881,11 @@ if [[ "$(podman container inspect -f '{{.State.Running}}' "$progname"-squid 2>/d
   # Start squid
   systemctl --user enable --now "$progname"-squid.service
 fi
+
+# Start the credential gateway if necessary, and write the agents'
+# (secret-free) configuration that points at it
+ensure_gateway
+update_vm_config
 
 # Create podman image, if necessary
 if ! podman image exists localhost/$progname:latest; then
@@ -545,28 +935,9 @@ needs_dotfile() {
   [[ -L "$sandbox_home/$1" || ! -e "$sandbox_home/$1" ]]
 }
 
-needs_dotfile .bash_profile && skel .bash_profile | install_dotfile .bash_profile
 needs_dotfile .bash_logout  && skel .bash_logout  | install_dotfile .bash_logout
-
-# Set up .bashrc: start from the image's skeleton, then add meridian startup
-needs_dotfile .bashrc && {
-  skel .bashrc
-  sed -E 's/^ {4}//' << 'EOF'
-    if [[ "$SANDBOX_AGENT" == opencode || "$SANDBOX_AGENT" == bash ]]; then
-      export ANTHROPIC_API_KEY=x
-      export ANTHROPIC_BASE_URL=http://127.0.0.1:3456
-      if ! pgrep -f "node (/usr(/local)?/bin/)?[m]eridian" &>/dev/null; then
-        mkdir -p ~/.cache
-        setsid -f meridian &>~/.cache/meridian.log
-        # Wait for meridian to accept connections
-        for _ in {1..50}; do
-          (exec 3<>/dev/tcp/127.0.0.1/3456) 2>/dev/null && break
-          sleep 0.1
-        done
-      fi
-    fi
-EOF
-} | install_dotfile .bashrc
+needs_dotfile .bash_profile && skel .bash_profile | install_dotfile .bash_profile
+needs_dotfile .bashrc && skel .bashrc | install_dotfile .bashrc
 
 # Set up tmux config
 needs_dotfile .tmux.conf && sed -E 's/^ {2}//' << 'EOF' | install_dotfile .tmux.conf
@@ -634,6 +1005,8 @@ podman run -it --rm \
   --tmpfs /var/tmp:rw,noexec,nosuid,size=100m \
   -v "$workspace:/workspace:O,upperdir=$overlay_dir/upper,workdir=$overlay_dir/work" \
   -v "$sandbox_home:/home/node" \
+  -v "$HOME/.config/$progname/claude-managed:/etc/claude-code:ro" \
+  -v "$HOME/.config/$progname/vm-config:/opt/sandbox-config:ro" \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
   -e TERM=xterm-256color \
@@ -641,7 +1014,10 @@ podman run -it --rm \
   -e HOME=/home/node \
   -e http_proxy=http://192.0.2.2:3128 \
   -e https_proxy=http://192.0.2.2:3128 \
-  -e no_proxy=localhost,127.0.0.1 \
+  -e no_proxy=localhost,127.0.0.1,$gateway_ip \
+  -e NO_PROXY=localhost,127.0.0.1,$gateway_ip \
+  -e ANTHROPIC_BASE_URL=http://$gateway_ip:$gateway_port/anthropic \
+  -e OPENCODE_CONFIG=/opt/sandbox-config/opencode.json \
   -e NODE_USE_ENV_PROXY=1 \
   "${podman_args[@]}" \
   "$progname" "${cmd[@]}" {overlay_lock}>&-
