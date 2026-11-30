@@ -972,7 +972,6 @@ skel() {
   podman run --rm --network none "$progname" cat /etc/skel/"$1" 2>/dev/null
 }
 
-# True if the dotfile still needs installing (or is a symlink to warn about)
 needs_dotfile() {
   [[ -e "$skel_dir/$1" || -L "$skel_dir/$1" ]] && return 1
   [[ -L "$sandbox_home/$1" || ! -e "$sandbox_home/$1" ]]
