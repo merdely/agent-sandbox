@@ -595,9 +595,10 @@ EOF
 #!/usr/bin/env bash
 
 if [[ -d /opt/sandbox-skel ]]; then
-  cp -a --update=none /opt/sandbox-skel/. "$HOME"/ 2>/dev/null ||
-    cp -an /opt/sandbox-skel/. "$HOME"/ 2>/dev/null ||
-    echo "sandbox: some files from the home template could not be copied" >&2
+  if ! err=$(cp -R -P --update=none /opt/sandbox-skel/. "$HOME"/ 2>&1); then
+    echo "sandbox: some files from the home template could not be copied:" >&2
+    printf '%s\n' "$err" | head -5 | sed 's/^/  /' >&2
+  fi
 fi
 
 pi_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
@@ -973,6 +974,7 @@ skel() {
 
 # True if the dotfile still needs installing (or is a symlink to warn about)
 needs_dotfile() {
+  [[ -e "$skel_dir/$1" || -L "$skel_dir/$1" ]] && return 1
   [[ -L "$sandbox_home/$1" || ! -e "$sandbox_home/$1" ]]
 }
 
