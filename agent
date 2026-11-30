@@ -185,11 +185,11 @@ update_containerfile() {
                 lazygit git subversion mercurial opencode \
             && rm -Rf /var/cache/pacman/pkg
 
-        RUN npm install -g \
-              @anthropic-ai/claude-code \
-              @rynfar/meridian \
-              opencode-with-claude && \
-            npm install -g --ignore-scripts @earendil-works/pi-coding-agent @earendil-works/pi-ai
+        RUN npm install -g --ignore-scripts \
+                @anthropic-ai/claude-code \
+                @earendil-works/pi-coding-agent \
+                @earendil-works/pi-ai \
+              && node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
 
         USER node
         ENV HOME=/home/node
