@@ -553,6 +553,14 @@ wait_for_gateway() {
   return 1
 }
 
+# claude_env as extra JSON members (validated in check_gateway_config)
+claude_env_json() {
+  local kv
+  for kv in "${claude_env[@]}"; do
+    printf ',\n    "%s": "%s"' "${kv%%=*}" "${kv#*=}"
+  done
+}
+
 update_vm_config() {
   local base=http://$gateway_ip:$gateway_port
   mkdir -p -- "$HOME"/.config/"$progname"/claude-managed "$HOME"/.config/"$progname"/vm-config || exit 1
