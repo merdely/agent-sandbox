@@ -270,6 +270,12 @@ gateway_secret_field=api_key
 gateway_llama_upstream=                               # http://host:port; empty disables
 gateway_llama_secret=secret/data/agent-sandbox/llama
 gateway_llama_model=local
+# Anthropic-format upstream: api.anthropic.com, or e.g. a company gateway
+gateway_anthropic_upstream=https://api.anthropic.com  # scheme://host[:port][/path prefix]
+gateway_anthropic_auth_header=X-Api-Key              # header the upstream expects the key in
+gateway_anthropic_auth_scheme=                        # e.g. Bearer, for "Authorization: Bearer <key>"
+gateway_anthropic_cacert=                             # host path to a PEM, if the upstream is privately signed
+claude_env=()                                         # extra env for Claude Code, e.g. (ANTHROPIC_MODEL=...)
 
 ## Credential gateway
 gateway_ip=192.0.2.3
@@ -305,6 +311,34 @@ check_gateway_config() {
       ok=false
     fi
   fi
+  if [[ ! "$gateway_anthropic_upstream" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]]; then
+    echo "Error: gateway_anthropic_upstream must be http(s)://host[:port][/path]: '$gateway_anthropic_upstream'" >&2
+    ok=false
+  fi
+  if [[ ! "$gateway_anthropic_auth_header" =~ ^[A-Za-z0-9-]+$ ]]; then
+    echo "Error: gateway_anthropic_auth_header is not a valid header name: '$gateway_anthropic_auth_header'" >&2
+    ok=false
+  fi
+  if [[ ! "$gateway_anthropic_auth_scheme" =~ ^[A-Za-z]*$ ]]; then
+    echo "Error: gateway_anthropic_auth_scheme must be a single word such as Bearer: '$gateway_anthropic_auth_scheme'" >&2
+    ok=false
+  fi
+  if [[ -n "$gateway_anthropic_cacert" && ! -r "$gateway_anthropic_cacert" ]]; then
+    echo "Error: gateway_anthropic_cacert '$gateway_anthropic_cacert' is not readable" >&2
+    ok=false
+  fi
+  # claude_env goes into the sandbox. Never credentials, and never a
+  # different endpoint: the gateway is the only way out.
+  local kv
+  for kv in "${claude_env[@]}"; do
+    if [[ ! "$kv" =~ ^[A-Z_][A-Z0-9_]*=[^\"\\]*$ ]]; then
+      echo "Error: claude_env entry must be NAME=value (no quotes or backslashes): '$kv'" >&2
+      ok=false
+    elif [[ "${kv%%=*}" =~ (KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)|^ANTHROPIC_BASE_URL$|^ANTHROPIC_BEDROCK_BASE_URL$|^ANTHROPIC_VERTEX_BASE_URL$|^HTTPS?_PROXY$ ]]; then
+      echo "Error: claude_env must not set ${kv%%=*} (credentials and endpoints are managed by the gateway)" >&2
+      ok=false
+    fi
+  done
   if [[ -n "$gateway_bao_cacert" && ! -r "$gateway_bao_cacert" ]]; then
     echo "Error: gateway_bao_cacert '$gateway_bao_cacert' is not readable" >&2
     ok=false
@@ -317,6 +351,39 @@ check_gateway_config() {
     fi
   done
   $ok
+}
+
+# The Anthropic route. Caddy upstream addresses cannot carry a path, so a
+# path prefix (company gateways often have one) is added with a rewrite.
+anthropic_snippet() {
+  local up=${gateway_anthropic_upstream%/} hostpart prefix value
+  hostpart=${up#*://}; hostpart=${hostpart%%/*}
+  prefix=${up#*://"$hostpart"}
+  value=$(bao_secret_ref "$gateway_anthropic_secret")
+  [[ -n "$gateway_anthropic_auth_scheme" ]] && value="$gateway_anthropic_auth_scheme $value"
+  printf '\n(anthropic) {\n'
+  printf '\turi strip_prefix /anthropic\n'
+  [[ -n "$prefix" ]] && printf '\trewrite * %s{uri}\n' "$prefix"
+  printf '\treverse_proxy %s://%s {\n' "${up%%://*}" "$hostpart"
+  # For https Caddy already sends the upstream's own Host; for http it would not
+  [[ "$up" == http://* ]] && printf '\t\theader_up Host {upstream_hostport}\n'
+  # Setting the credential header replaces whatever the client sent in it;
+  # remove the other usual credential header so no placeholder leaks through.
+  # (Never delete and set the same header: the order Caddy applies them in
+  # would decide whether the key survives.)
+  local h=${gateway_anthropic_auth_header,,}
+  [[ "$h" != authorization ]] && printf '\t\theader_up -Authorization\n'
+  [[ "$h" != x-api-key ]] && printf '\t\theader_up -X-Api-Key\n'
+  printf '\t\theader_up %s "%s"\n' "$gateway_anthropic_auth_header" "$value"
+  if [[ -n "$gateway_anthropic_cacert" && "$up" == https://* ]]; then
+    printf '\t\ttransport http {\n'
+    printf '\t\t\ttls_trust_pool file /etc/gateway/anthropic-ca.pem\n'
+    printf '\t\t}\n'
+  fi
+  printf '\t\t# Stream server-sent events without buffering\n'
+  printf '\t\tflush_interval -1\n'
+  printf '\t}\n'
+  printf '}\n'
 }
 
 bao_secret_ref() {
@@ -413,17 +480,8 @@ EOF
        admin localhost:2019
       }
 
-      (anthropic) {
-       uri strip_prefix /anthropic
-       reverse_proxy https://api.anthropic.com {
-           header_up Host {upstream_hostport}
-           header_up -Authorization
-           header_up X-Api-Key "$(bao_secret_ref "$gateway_anthropic_secret")"
-           # Stream server-sent events without buffering
-           flush_interval -1
-       }
-      }
 EOF
+    anthropic_snippet
     if [[ -n "$gateway_llama_upstream" ]]; then
       sed -E 's/^ {6}//' <<EOF
 
@@ -489,6 +547,12 @@ EOF
       }
 EOF
   } > "$gateway_dir"/etc/Caddyfile.tmpl
+
+  # CA for a privately signed Anthropic-format upstream
+  rm -f -- "$gateway_dir"/etc/anthropic-ca.pem
+  if [[ -n "$gateway_anthropic_cacert" ]]; then
+    cp -- "$gateway_anthropic_cacert" "$gateway_dir"/etc/anthropic-ca.pem || exit 1
+  fi
 
   # CA for a privately signed OpenBao server
   rm -f -- "$gateway_dir"/etc/ca.pem
