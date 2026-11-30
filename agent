@@ -629,6 +629,39 @@ update_vm_config() {
   local base=http://$gateway_ip:$gateway_port
   mkdir -p -- "$HOME"/.config/"$progname"/claude-managed "$HOME"/.config/"$progname"/vm-config || exit 1
 
+  # Instructions for every agent (read-only inside the sandbox). Override with
+  # ~/.config/$progname/instructions.md.
+  #   Claude Code: managed CLAUDE.md in /etc/claude-code (cannot be excluded)
+  #   opencode:    "instructions" in the managed opencode.json
+  #   pi:          a marked block added to ~/.pi/agent/AGENTS.md by init.sh
+  if [[ -r "$HOME"/.config/"$progname"/instructions.md ]]; then
+    cp -- "$HOME"/.config/"$progname"/instructions.md "$HOME"/.config/"$progname"/vm-config/AGENTS.md || exit 1
+  else
+    cat > "$HOME"/.config/"$progname"/vm-config/AGENTS.md <<'SANDBOX_INSTR_EOF'
+## Sandbox: saving files for the user
+
+You are running in an isolated sandbox. The user cannot see `/workspace` or
+anything else in it, with one exception: **`/output`**. It is the only place
+that reaches the user's own computer, and it persists between sessions.
+
+- Whenever the user asks you to save, export, write out, hand over or give
+  them a file (patches, diffs, reports, logs, notes, generated files,
+  anything), write it to `/output`. Never assume a file saved anywhere else
+  will reach the user.
+- Patches for commits: `git format-patch -o /output/<repo-name>/ <base>..HEAD`,
+  so the user can apply them with `git am`. If you are not sure which base
+  the user means, ask.
+- Uncommitted changes, including new files:
+  `git add -A && git diff --cached --binary > /output/<repo-name>-<topic>.patch`
+- Use clear, descriptive file names, create subdirectories as needed, and
+  do not overwrite existing files in `/output` unless the user asks you to.
+- After saving, tell the user exactly which paths under `/output` you wrote.
+- Pushing to remotes is not possible from the sandbox; it is expected to
+  fail and is not something to fix. Saving to `/output` is how work leaves.
+SANDBOX_INSTR_EOF
+  fi
+  cp -- "$HOME"/.config/"$progname"/vm-config/AGENTS.md "$HOME"/.config/"$progname"/claude-managed/CLAUDE.md || exit 1
+
   cat > "$HOME"/.config/"$progname"/claude-managed/managed-settings.json <<EOF
 {
   "apiKeyHelper": "echo agent-sandbox-placeholder",
@@ -678,6 +711,30 @@ if mkdir -p -- "$pi_dir" 2>/dev/null; then
   ln -sfT /opt/sandbox-config/pi-models.json "$pi_dir/models.json" 2>/dev/null ||
     echo "sandbox: could not link $pi_dir/models.json (is it a directory?)" >&2
 fi
+
+# pi reads only its own global AGENTS.md (or CLAUDE.md, if that is the one
+# it has), so the sandbox instructions go into a marked block there,
+# replaced every start. Everything else in the file is left alone.
+begin='<!-- agent-sandbox:begin (managed; replaced at every start) -->'
+end='<!-- agent-sandbox:end -->'
+pi_md=$pi_dir/AGENTS.md
+[[ ! -e "$pi_md" && -e "$pi_dir/CLAUDE.md" ]] && pi_md=$pi_dir/CLAUDE.md
+if [[ -r /opt/sandbox-config/AGENTS.md ]] && mkdir -p -- "$pi_dir" 2>/dev/null; then
+  rest=
+  if [[ -f "$pi_md" ]]; then
+    rest=$(awk -v b="$begin" -v e="$end" '$0 == b { skip = 1; next }
+                                          $0 == e { skip = 0; next }
+                                          !skip' "$pi_md")
+  fi
+  if tmp=$(mktemp -- "$pi_dir/.agent-sandbox.XXXXXX"); then
+    {
+      [[ -n "$rest" ]] && printf '%s\n\n' "$rest"
+      printf '%s\n' "$begin"
+      cat /opt/sandbox-config/AGENTS.md
+      printf '%s\n' "$end"
+    } > "$tmp" && mv -f -- "$tmp" "$pi_md" || rm -f -- "$tmp"
+  fi
+fi
 exec "$@"
 EOF
 
@@ -686,6 +743,7 @@ EOF
     printf '{\n'
     printf '  "$schema": "https://opencode.ai/config.json",\n'
     printf '  "share": "disabled",\n'
+    printf '  "instructions": ["/opt/sandbox-config/AGENTS.md"],\n'
     printf '  "provider": {\n'
     printf '    "anthropic": {\n'
     printf '      "options": { "baseURL": "%s/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n' "$base"
@@ -746,6 +804,7 @@ usage() {
   echo "            is then shared by every workspace launched with -n NAME"
   echo "  -H HOME : Use this HOME directory for the sandbox"
   echo "            (default: a separate home per workspace)"
+  echo "  -O DIR  : Directory to save output (default: $output_dir/WS_KEY)"
   echo "  -C      : (re-)install ~/.config/$progname/Containerfile from template"
   echo "  -N      : (re-)install network definition files from template"
   echo "  -Q      : (re-)install quadlet/service file from template"
@@ -772,11 +831,14 @@ reset_overlay=false
 gateway_update=false
 podman_args=()
 name_given=false
+output_dir=~/.local/share/"$progname"/output
+output_dir_set=false
 # shellcheck disable=2034
-while getopts ":hn:H:CNQSRGbcopsrtT" opt; do
+while getopts ":hn:H:O:CNQSRGbcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ; name_given=true ;;
     H) sandbox_home=$OPTARG ;;
+    O) output_dir=$OPTARG ; output_dir_set=true ;;
     C) echo "Updating ~/.config/$progname/Containerfile from template"
        if [[ -e "$HOME"/.config/"$progname"/Containerfile ]]; then
          cp -p "$HOME"/.config/"$progname"/Containerfile "$HOME"/.config/"$progname"/Containerfile."$(date +"%Y%m%d-%H%M%S")"
@@ -883,8 +945,9 @@ check_mount_path() {
                    .zshrc .zshenv .zprofile .gitconfig .npmrc .docker .kube; do
     protected=$real_home/$protected
     if [[ "$path" == "$protected" || "$path" == "$protected"/* ]]; then
-      # Allow the default sandbox home location, nothing else under ~/.local
+      # Allow the default sandbox home and output locations, nothing else under ~/.local
       [[ "$label" == "sandbox home" && "$path" == "$real_home/.local/share/$progname/homes/"* ]] && continue
+      [[ "$label" == "output directory" && "$path" == "$real_home/.local/share/$progname/output/"* ]] && continue
       echo "Error: $label ($path) is inside $protected, which the host trusts" >&2
       exit 1
     fi
@@ -908,6 +971,20 @@ fi
 # Setup persistent upper-layer for workspace
 ws_key=$(printf '%s' "$workspace" | sha256sum | cut -c1-16)-${workspace##*/}
 ws_key=${ws_key//[^A-Za-z0-9._-]/_}
+
+# Output directory: writable by the agent, so it gets the same checks as the
+# other writable mounts, and must not overlap the workspace (the agent would
+# be writing into your real files) or anything the host trusts.
+if ! "$output_dir_set"; then
+  output_dir=$output_dir/$ws_key
+fi
+output_dir=$(realpath -m -- "$output_dir") || exit 1
+check_mount_chars "$output_dir"
+if [[ "$output_dir" == "$workspace" || "$output_dir" == "$workspace"/* || "$workspace" == "$output_dir"/* ]]; then
+  echo "Error: the output directory and the workspace must not overlap" >&2; exit 1
+fi
+check_mount_path "$output_dir" "output directory"
+mkdir -p -- "$output_dir" || exit 1
 
 # Sandbox home per workspace
 # -n NAME shares a named home on purpose
@@ -999,6 +1076,9 @@ if [[ "$sandbox_home" == "$workspace" || "$sandbox_home" == "$workspace"/* || "$
   echo "Error: the sandbox home and the workspace must not overlap" >&2; exit 1
 fi
 
+if [[ "$sandbox_home" == "$output_dir" || "$sandbox_home" == "$output_dir"/* || "$output_dir" == "$sandbox_home"/* ]]; then
+  echo "Error: the sandbox home and the output directory must not overlap" >&2; exit 1
+fi
 check_mount_path "$sandbox_home" "sandbox home"
 mkdir -p -- "$sandbox_home" || exit 1
 
@@ -1123,6 +1203,7 @@ podman run -it --rm \
   -v "$sandbox_home:/home/node" \
   -v "$HOME/.config/$progname/claude-managed:/etc/claude-code:ro" \
   -v "$HOME/.config/$progname/vm-config:/opt/sandbox-config:ro" \
+  -v "$output_dir:/output" \
   -v "$skel_dir:/opt/sandbox-skel:ro" \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
