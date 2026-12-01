@@ -712,6 +712,10 @@ route_snippet() {
   for h in Authorization X-Api-Key Proxy-Authorization Cookie; do
     [[ "${h,,}" != "${auth_header,,}" ]] && printf '\t\theader_up -%s\n' "$h"
   done
+  # Don't tell upstreams about the sandbox network: Caddy adds these by
+  # default, and firewalls treat proxied requests from private addresses
+  # with suspicion
+  printf '\t\theader_up -X-Forwarded-For\n\t\theader_up -X-Forwarded-Proto\n\t\theader_up -X-Forwarded-Host\n'
   [[ -n "$auth_header" ]] && printf '\t\theader_up %s "%s"\n' "$auth_header" "$auth_value"
   if [[ -n "${RT_CACERT[i]}" && "$up" == https://* ]]; then
     printf '\t\ttransport http {\n'
@@ -1122,7 +1126,9 @@ update_vm_config() {
   mkdir -p -- "$claude_managed_dir" "$vm_config_dir" || exit 1
 
   # Instructions for every agent (read-only inside the sandbox). Override with
-  # ~/.config/$progname/instructions.md.
+  # ~/.config/$progname/instructions.md. They travel inside every model
+  # request, where gateways' firewalls inspect them: keep them free of
+  # shell syntax, HTML-like <tags>, ".." and backticks.
   #   Claude Code: managed CLAUDE.md in /etc/claude-code (cannot be excluded)
   #   opencode:    "instructions" in the managed opencode.json
   #   pi:          a marked block added to ~/.pi/agent/AGENTS.md by init.sh
@@ -1132,32 +1138,35 @@ update_vm_config() {
     cat > "$vm_config_dir"/AGENTS.md <<'SANDBOX_INSTR_EOF'
 ## Sandbox: saving files for the user
 
-You are running in an isolated sandbox. The user cannot see `/workspace` or
-anything else in it, with one exception: **`/output`**. It is the only place
-that reaches the user's own computer, and it persists between sessions.
+You are running in an isolated sandbox. The user cannot see /workspace or
+anything else in it, with one exception: the /output directory. It is the
+only place that reaches the user's own computer, and it persists between
+sessions.
 
 - Whenever the user asks you to save, export, write out, hand over or give
   them a file (patches, diffs, reports, logs, notes, generated files,
-  anything), write it to `/output`. Never assume a file saved anywhere else
-  will reach the user.
-- Patches for commits: `git format-patch -o /output/<repo-name>/ <base>..HEAD`,
-  so the user can apply them with `git am`. If you are not sure which base
-  the user means, ask.
-- Uncommitted changes, including new files:
-  `git add -A && git diff --cached --binary > /output/<repo-name>-<topic>.patch`
+  anything), write it under /output. Never assume a file saved anywhere
+  else will reach the user.
+- Patches for commits: run git format-patch with its -o option set to a
+  subdirectory of /output named after the repository, and give it the
+  commit the patches should start after, so the user can apply them with
+  git am. If you are not sure which starting point the user means, ask.
+- Uncommitted changes, including new files: stage everything with git add
+  -A, then save the output of git diff --cached --binary as a .patch file
+  in /output, named after the repository and the topic.
 - Use clear, descriptive file names, create subdirectories as needed, and
-  do not overwrite existing files in `/output` unless the user asks you to.
-- After saving, tell the user exactly which paths under `/output` you wrote.
+  do not overwrite existing files in /output unless the user asks you to.
+- After saving, tell the user exactly which paths under /output you wrote.
 - Pushing to remotes is not possible from the sandbox; it is expected to
-  fail and is not something to fix. Saving to `/output` is how work leaves.
+  fail and is not something to fix. Saving to /output is how work leaves.
 
 ## Sandbox: internet access
 
 Internet access goes through a filtering proxy. Most sites are blocked, and
-some are download-only (GET and HEAD, no uploads, short URLs). A 403 from
-the proxy or a TLS/connection error to a site means it is not allowed:
-tell the user which site and why you need it, and do not try to work
-around the proxy.
+some are download-only (GET and HEAD requests, no uploads, short URLs). A
+403 from the proxy or a TLS or connection error for a site means it is not
+allowed: tell the user which site and why you need it, and do not try to
+work around the proxy.
 SANDBOX_INSTR_EOF
   fi
   cp -- "$vm_config_dir"/AGENTS.md "$claude_managed_dir"/CLAUDE.md || exit 1
