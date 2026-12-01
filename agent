@@ -693,14 +693,17 @@ route_auth() {
 }
 
 # Caddy snippet for route $1. Caddy upstream addresses cannot carry a
-# path, so an upstream path prefix is added with a rewrite.
+# path, so an upstream path prefix is added with a rewrite. Everything is
+# wrapped in a route block so it runs in the order written: Caddy's default
+# directive order puts rewrite before uri, which would add the prefix first
+# and then fail to strip /NAME (sending /PREFIX/NAME/... upstream).
 route_snippet() {
   local i=$1 up=${RT_UP[$1]%/} hostpart prefix h sn
   sn=r_${RT_NAME[i]//-/_}
   hostpart=${up#*://}; hostpart=${hostpart%%/*}
   prefix=${up#*://"$hostpart"}
   route_auth "$i"
-  printf '\n(%s) {\n' "$sn"
+  printf '\n(%s) {\n\troute {\n' "$sn"
   printf '\turi strip_prefix /%s\n' "${RT_NAME[i]}"
   [[ -n "$prefix" ]] && printf '\trewrite * %s{uri}\n' "$prefix"
   printf '\treverse_proxy %s://%s {\n' "${up%%://*}" "$hostpart"
@@ -724,7 +727,7 @@ route_snippet() {
   fi
   printf '\t\t# Stream responses (server-sent events) without buffering\n'
   printf '\t\tflush_interval -1\n'
-  printf '\t}\n}\n'
+  printf '\t}\n\t}\n}\n'
 }
 
 # The whole Caddyfile template, from the parsed routes
