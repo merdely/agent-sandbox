@@ -74,16 +74,9 @@ update_squid_conf() {
     # acl agent_https_allowed dstdomain -n SITE
     # acl agent_https_allowed dstdomain -n .DOMAIN
 
-    # acl agent_https_allowed dstdomain -n api.anthropic.com
-    # acl agent_https_allowed dstdomain -n bridge.claudeusercontent.com
-    # acl agent_https_allowed dstdomain -n claude.com
-    # acl agent_https_allowed dstdomain -n code.claude.com
-    # acl agent_https_allowed dstdomain -n downloads.claude.ai
-    # acl agent_https_allowed dstdomain -n mcp-proxy.anthropic.com
-    # acl agent_https_allowed dstdomain -n platform.claude.com
-    acl agent_https_allowed dstdomain -n models.dev
-    acl agent_https_allowed dstdomain -n .opencode.ai
-    acl agent_https_allowed dstdomain -n pi.dev
+    # acl agent_https_allowed dstdomain -n .opencode.ai
+    # acl agent_https_allowed dstdomain -n models.dev
+    # acl agent_https_allowed dstdomain -n pi.dev
     
     # acl agent_https_allowed dstdomain -n raw.githubusercontent.com
     # acl agent_https_allowed dstdomain -n api.github.com
@@ -166,7 +159,7 @@ update_containerfile() {
   fi
   case "$AGENT_CONTAINER_BASE" in
     archlinux)
-      cat <<EOF > "$HOME"/.config/"$progname"/Containerfile
+      cat <<'EOF' > "$HOME"/.config/"$progname"/Containerfile
         FROM docker.io/archlinux/archlinux:latest
 
         RUN dbus-uuidgen --ensure=/etc/machine-id \
@@ -197,7 +190,7 @@ update_containerfile() {
 EOF
       ;;
     debian)
-      cat <<EOF > "$HOME"/.config/"$progname"/Containerfile
+      cat <<'EOF' > "$HOME"/.config/"$progname"/Containerfile
         FROM docker.io/library/node:26-trixie-slim
         ENV DEBIAN_FRONTEND=noninteractive
 
@@ -214,13 +207,14 @@ EOF
             && locale-gen \
             && rm -rf /var/lib/apt/lists/*
 
-        RUN npm install -g \
-              npm@12 \
-              @anthropic-ai/claude-code \
-              opencode-ai \
-              @rynfar/meridian \
-              opencode-with-claude && \
-            npm install -g --ignore-scripts @earendil-works/pi-coding-agent
+        RUN npm install -g npm@12 \
+            && npm install -g --ignore-scripts \
+                @anthropic-ai/claude-code \
+                @earendil-works/pi-coding-agent \
+                @earendil-works/pi-ai \
+            && node "$(npm root -g)/@anthropic-ai/claude-code/install.cjs"
+        # opencode's npm package installs its platform binary from a script
+        RUN npm install -g opencode-ai
 
         RUN dbus-uuidgen --ensure=/etc/machine-id
 
@@ -263,174 +257,575 @@ use_tmux=true
 : "${AGENT_CONTAINER_BASE:=archlinux}"
 
 # Credential gateway settings (override in ~/.config/$progname/config)
-gateway_bao_addr=                                     # https://vault.example.com
-gateway_bao_cacert=                                   # host path to a PEM, if privately signed
-gateway_anthropic_secret=secret/data/agent-sandbox/anthropic
-gateway_secret_field=api_key
-gateway_llama_upstream=                               # http://host:port; empty disables
-gateway_llama_secret=secret/data/agent-sandbox/llama
-gateway_llama_model=local
-# Anthropic-format upstream: api.anthropic.com, or e.g. a company gateway
-gateway_anthropic_upstream=https://api.anthropic.com  # scheme://host[:port][/path prefix]
-gateway_anthropic_auth_header=X-Api-Key              # header the upstream expects the key in
-gateway_anthropic_auth_scheme=                        # e.g. Bearer, for "Authorization: Bearer <key>"
-gateway_anthropic_cacert=                             # host path to a PEM, if the upstream is privately signed
-claude_env=()                                         # extra env for Claude Code, e.g. (ANTHROPIC_MODEL=...)
+# Where the gateway gets the credentials it adds (they never enter the sandbox):
+#   openbao  OpenBao Agent, AppRole login (default)
+#   vault    HashiCorp Vault Agent, AppRole login
+#   file     a JSON file on this machine, readable only by you
+gateway_secrets_backend=openbao
+gateway_secrets_addr=                                 # openbao/vault: https://vault.example.com
+gateway_secrets_cacert=                               # openbao/vault: PEM, if privately signed
+gateway_secrets_file=$HOME/.config/$progname/secrets.json   # file: {"name": {"field": "value"}}
+gateway_openbao_image=quay.io/openbao/openbao:latest
+gateway_vault_image=docker.io/hashicorp/vault:latest
+gateway_secret_field=api_key                          # default secret field for routes without field=
+
+# Gateway routes, one per entry (see GATEWAY.md). At least one is required.
+#   name=NAME           path prefix in the sandbox: http://192.0.2.3:8080/NAME/...
+#   upstream=URL        http(s)://host[:port][/path prefix]
+#   secret=PATH         OpenBao KV v2 path (secret/data/...) holding the credential
+#   field=FIELD         field in that secret (default: $gateway_secret_field)
+#   auth=...            bearer | header:NAME | header:NAME:SCHEME |
+#                       basic:USER | basic-field:USERFIELD
+#   allow=M:/path,...   methods and paths the sandbox may use (everything else
+#                       is refused); M is GET, HEAD, POST, PUT, PATCH, DELETE or
+#                       ANY; * is a wildcard. May be repeated.
+#   cacert=FILE         PEM to trust for a privately signed upstream
+#   git=PREFIX,...      URL prefixes git should send through this route
+gateway_routes=()
+
+# Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
+# Never credentials: names that look like secrets or proxies are refused.
+sandbox_env=()
 
 ## Credential gateway
 gateway_ip=192.0.2.3
 gateway_port=8080
 gateway_dir=$HOME/.config/$progname/gateway
+agents_dir=$HOME/.config/$progname/agents
 
-# Validate gateway config
+# Split gateway_routes into RT_* arrays, one index per route
+parse_routes() {
+  RT_NAME=() RT_UP=() RT_SECRET=() RT_FIELD=() RT_AUTH=() RT_ALLOW=() RT_CACERT=() RT_GIT=()
+  local entry token key val i=0 err=0 tokens
+  local name up secret field auth allow cacert git
+  for entry in "${gateway_routes[@]}"; do
+    name="" up="" secret="" field=$gateway_secret_field auth="" allow="" cacert="" git=""
+    # One route may span several lines; read -a does no glob expansion of *
+    read -ra tokens <<< "${entry//$'\n'/ }"
+    for token in "${tokens[@]}"; do
+      if [[ "$token" != *=* ]]; then
+        echo "Error: gateway route $((i + 1)): '$token' is not key=value" >&2; err=1; continue
+      fi
+      key=${token%%=*} val=${token#*=}
+      case $key in
+        name)     name=$val ;;
+        upstream) up=$val ;;
+        secret)   secret=$val ;;
+        field)    field=$val ;;
+        auth)     auth=$val ;;
+        allow)    allow=${allow:+$allow,}$val ;;
+        cacert)   cacert=${val/#\~/$HOME} ;;
+        git)      git=${git:+$git,}$val ;;
+        *) echo "Error: gateway route $((i + 1)): unknown key '$key'" >&2; err=1 ;;
+      esac
+    done
+    RT_NAME[i]=$name RT_UP[i]=$up RT_SECRET[i]=$secret RT_FIELD[i]=$field
+    RT_AUTH[i]=$auth RT_ALLOW[i]=$allow RT_CACERT[i]=$cacert RT_GIT[i]=$git
+    i=$((i + 1))
+  done
+  return $err
+}
+
+# NAME=value entries that go into the sandbox: never credentials or proxies
+check_env_list() {
+  local label=$1 kv ok=0; shift
+  for kv in "$@"; do
+    if [[ ! "$kv" =~ ^[A-Za-z_][A-Za-z0-9_]*=[^\"\\]*$ ]]; then
+      echo "Error: $label entry must be NAME=value (no quotes or backslashes): '$kv'" >&2; ok=1
+    elif [[ "${kv%%=*}" =~ (KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH)|PROXY ]] &&
+         [[ "${kv%%=*}" != CLAUDE_CODE_SKIP_*_AUTH ]]; then
+      echo "Error: $label must not set ${kv%%=*} (credentials and proxies are managed by the gateway)" >&2; ok=1
+    fi
+  done
+  return $ok
+}
+
+# Validate everything that ends up in generated config files
 check_gateway_config() {
-  local ok=true
-  if [[ ! "$gateway_bao_addr" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
-    echo "Error: gateway_bao_addr must be set to https://host[:port] in ~/.config/$progname/config" >&2
-    ok=false
-  fi
-  if [[ ! "$gateway_anthropic_secret" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$ ]]; then
-    echo "Error: gateway_anthropic_secret is not a valid OpenBao path: '$gateway_anthropic_secret'" >&2
-    ok=false
-  fi
+  local ok=true i j m p entry f
   if [[ ! "$gateway_secret_field" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
     echo "Error: gateway_secret_field is not a valid field name: '$gateway_secret_field'" >&2
     ok=false
   fi
-  if [[ -n "$gateway_llama_upstream" ]]; then
-    if [[ ! "$gateway_llama_upstream" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]]; then
-      echo "Error: gateway_llama_upstream must be http(s)://host[:port] with no path: '$gateway_llama_upstream'" >&2
-      ok=false
-    fi
-    if [[ ! "$gateway_llama_secret" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$ ]]; then
-      echo "Error: gateway_llama_secret is not a valid OpenBao path: '$gateway_llama_secret'" >&2
-      ok=false
-    fi
-    if [[ ! "$gateway_llama_model" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
-      echo "Error: gateway_llama_model is not a valid model id: '$gateway_llama_model'" >&2
-      ok=false
-    fi
-  fi
-  if [[ ! "$gateway_anthropic_upstream" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]]; then
-    echo "Error: gateway_anthropic_upstream must be http(s)://host[:port][/path]: '$gateway_anthropic_upstream'" >&2
+  if (( ${#gateway_routes[@]} == 0 )); then
+    echo "Error: no gateway routes configured; add gateway_routes to ~/.config/$progname/config (see GATEWAY.md)" >&2
     ok=false
   fi
-  if [[ ! "$gateway_anthropic_auth_header" =~ ^[A-Za-z0-9-]+$ ]]; then
-    echo "Error: gateway_anthropic_auth_header is not a valid header name: '$gateway_anthropic_auth_header'" >&2
-    ok=false
-  fi
-  if [[ ! "$gateway_anthropic_auth_scheme" =~ ^[A-Za-z]*$ ]]; then
-    echo "Error: gateway_anthropic_auth_scheme must be a single word such as Bearer: '$gateway_anthropic_auth_scheme'" >&2
-    ok=false
-  fi
-  if [[ -n "$gateway_anthropic_cacert" && ! -r "$gateway_anthropic_cacert" ]]; then
-    echo "Error: gateway_anthropic_cacert '$gateway_anthropic_cacert' is not readable" >&2
-    ok=false
-  fi
-  # claude_env goes into the sandbox. Never credentials, and never a
-  # different endpoint: the gateway is the only way out.
-  local kv
-  for kv in "${claude_env[@]}"; do
-    if [[ ! "$kv" =~ ^[A-Z_][A-Z0-9_]*=[^\"\\]*$ ]]; then
-      echo "Error: claude_env entry must be NAME=value (no quotes or backslashes): '$kv'" >&2
-      ok=false
-    elif [[ "${kv%%=*}" =~ (KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL)|^ANTHROPIC_BASE_URL$|^ANTHROPIC_BEDROCK_BASE_URL$|^ANTHROPIC_VERTEX_BASE_URL$|^HTTPS?_PROXY$ ]]; then
-      echo "Error: claude_env must not set ${kv%%=*} (credentials and endpoints are managed by the gateway)" >&2
-      ok=false
+  parse_routes || ok=false
+  for i in "${!RT_NAME[@]}"; do
+    local r="gateway route $((i + 1)) (${RT_NAME[i]:-unnamed})"
+    if [[ ! "${RT_NAME[i]}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+      echo "Error: $r: name must be lowercase letters, digits and '-'" >&2; ok=false
     fi
+    for j in "${!RT_NAME[@]}"; do
+      (( j < i )) && [[ "${RT_NAME[j]}" == "${RT_NAME[i]}" ]] &&
+        { echo "Error: $r: name used twice" >&2; ok=false; }
+    done
+    if [[ ! "${RT_UP[i]}" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]+)*/?$ ]]; then
+      echo "Error: $r: upstream must be http(s)://host[:port][/path]: '${RT_UP[i]}'" >&2; ok=false
+    fi
+    if [[ -n "${RT_SECRET[i]}" && ! "${RT_SECRET[i]}" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]]; then
+      echo "Error: $r: secret is not a valid secret name or path: '${RT_SECRET[i]}'" >&2; ok=false
+    fi
+    if [[ ! "${RT_FIELD[i]}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "Error: $r: field is not a valid field name: '${RT_FIELD[i]}'" >&2; ok=false
+    fi
+    case ${RT_AUTH[i]} in
+      ''|bearer) ;;
+      header:*)
+        [[ "${RT_AUTH[i]}" =~ ^header:[A-Za-z0-9-]+(:[A-Za-z]+)?$ ]] ||
+          { echo "Error: $r: auth must be header:NAME or header:NAME:SCHEME: '${RT_AUTH[i]}'" >&2; ok=false; } ;;
+      basic:*)
+        [[ "${RT_AUTH[i]}" =~ ^basic:[A-Za-z0-9._@+-]+$ ]] ||
+          { echo "Error: $r: auth basic:USER has an invalid user: '${RT_AUTH[i]}'" >&2; ok=false; } ;;
+      basic-field:*)
+        [[ "${RT_AUTH[i]}" =~ ^basic-field:[A-Za-z_][A-Za-z0-9_]*$ ]] ||
+          { echo "Error: $r: auth basic-field:FIELD has an invalid field: '${RT_AUTH[i]}'" >&2; ok=false; } ;;
+      *) echo "Error: $r: unknown auth '${RT_AUTH[i]}'" >&2; ok=false ;;
+    esac
+    if [[ -n "${RT_AUTH[i]}" && -z "${RT_SECRET[i]}" ]]; then
+      echo "Error: $r: auth= needs secret=" >&2; ok=false
+    elif [[ -z "${RT_AUTH[i]}" && -n "${RT_SECRET[i]}" ]]; then
+      echo "Error: $r: secret= needs auth= (how to send it)" >&2; ok=false
+    fi
+    if [[ -z "${RT_ALLOW[i]}" ]]; then
+      echo "Error: $r: allow= is required (everything else is refused)" >&2; ok=false
+    fi
+    local allows=() gits=()
+    IFS=, read -ra allows <<< "${RT_ALLOW[i]}"
+    for entry in "${allows[@]}"; do
+      if [[ ! "$entry" =~ ^(GET|HEAD|POST|PUT|PATCH|DELETE|ANY):/[A-Za-z0-9._~*/@:+=-]*$ ]]; then
+        echo "Error: $r: allow entry must be METHOD:/path: '$entry'" >&2; ok=false
+      fi
+    done
+    if [[ -n "${RT_CACERT[i]}" && ! -r "${RT_CACERT[i]}" ]]; then
+      echo "Error: $r: cacert '${RT_CACERT[i]}' is not readable" >&2; ok=false
+    fi
+    IFS=, read -ra gits <<< "${RT_GIT[i]}"
+    for entry in "${gits[@]}"; do
+      [[ "$entry" =~ ^[A-Za-z0-9@:/._-]+$ ]] ||
+        { echo "Error: $r: git prefix has unexpected characters: '$entry'" >&2; ok=false; }
+    done
   done
-  if [[ -n "$gateway_bao_cacert" && ! -r "$gateway_bao_cacert" ]]; then
-    echo "Error: gateway_bao_cacert '$gateway_bao_cacert' is not readable" >&2
-    ok=false
-  fi
-  local f
-  for f in role_id secret_id; do
-    if [[ ! -s "$gateway_dir/etc/approle/$f" ]]; then
-      echo "Error: missing $gateway_dir/etc/approle/$f (see README: Credential gateway)" >&2
-      ok=false
-    fi
-  done
+  check_env_list sandbox_env "${sandbox_env[@]}" || ok=false
+  check_secrets_backend || ok=false
   $ok
 }
 
-# The Anthropic route. Caddy upstream addresses cannot carry a path, so a
-# path prefix (company gateways often have one) is added with a rewrite.
-anthropic_snippet() {
-  local up=${gateway_anthropic_upstream%/} hostpart prefix value
+check_secrets_backend() {
+  local ok=0 f
+  case $gateway_secrets_backend in
+    openbao|vault)
+      if [[ ! "$gateway_secrets_addr" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]]; then
+        echo "Error: gateway_secrets_addr must be set to https://host[:port] in ~/.config/$progname/config" >&2
+        ok=1
+      fi
+      if [[ -n "$gateway_secrets_cacert" && ! -r "$gateway_secrets_cacert" ]]; then
+        echo "Error: gateway_secrets_cacert '$gateway_secrets_cacert' is not readable" >&2
+        ok=1
+      fi
+      for f in role_id secret_id; do
+        if [[ ! -s "$gateway_dir/etc/approle/$f" ]]; then
+          echo "Error: missing $gateway_dir/etc/approle/$f (see GATEWAY.md: Secrets)" >&2
+          ok=1
+        fi
+      done
+      ;;
+    file) check_secrets_file || ok=1 ;;
+    *) echo "Error: gateway_secrets_backend must be openbao, vault or file: '$gateway_secrets_backend'" >&2; ok=1 ;;
+  esac
+  return $ok
+}
+
+# The file backend: a JSON object of named secrets, each an object of fields.
+# Checked here, on the host, so a typo fails now rather than as a 502 later.
+check_secrets_file() {
+  local f=$gateway_secrets_file mode i fld
+  if [[ "$f" == *[:,]* ]]; then
+    echo "Error: gateway_secrets_file '$f' contains ':' or ',', which podman cannot mount" >&2; return 1
+  fi
+  case $(realpath -m -- "$f") in
+    "$(realpath -m -- "$agents_dir")"/*|"$(realpath -m -- "$HOME/.config/$progname/skel")"/*)
+      echo "Error: gateway_secrets_file must not be inside the agent config or home template folders" >&2; return 1 ;;
+  esac
+  if [[ ! -f "$f" ]]; then
+    echo "Error: $f does not exist. Create it (see GATEWAY.md: Secrets) and run: chmod 600 $f" >&2; return 1
+  fi
+  if ! command -v jq &>/dev/null; then
+    echo "Error: the file secrets backend needs jq on this machine to check $f" >&2; return 1
+  fi
+  mode=$(stat -L -c %a -- "$f")
+  if (( 8#$mode & 8#077 )); then
+    echo "Error: $f is readable by other users (mode $mode); run: chmod 600 $f" >&2; return 1
+  fi
+  if [[ "$(stat -L -c %u -- "$f")" != "$(id -u)" ]]; then
+    echo "Error: $f is not owned by you" >&2; return 1
+  fi
+  if ! jq -e 'type == "object" and all(.[]; type == "object")' "$f" &>/dev/null; then
+    echo "Error: $f must be a JSON object of named secrets, each an object of fields" >&2; return 1
+  fi
+  for i in "${!RT_NAME[@]}"; do
+    [[ -n "${RT_SECRET[i]}" ]] || continue
+    for fld in "${RT_FIELD[i]}" ${RT_AUTH[i]#basic-field:}; do
+      [[ "${RT_AUTH[i]}" != basic-field:* && "$fld" != "${RT_FIELD[i]}" ]] && continue
+      if ! jq -e --arg p "${RT_SECRET[i]}" --arg k "$fld" \
+             '.[$p][$k] | type == "string" and (gsub("\\s"; "") | length > 0)' "$f" &>/dev/null; then
+        echo "Error: route ${RT_NAME[i]}: $f has no non-empty \"$fld\" in \"${RT_SECRET[i]}\"" >&2
+        return 1
+      fi
+    done
+  done
+}
+
+# The secrets agent (openbao/vault): image, and the binary's name in it
+secrets_agent_image() {
+  case $gateway_secrets_backend in
+    openbao) printf '%s\n' "$gateway_openbao_image" ;;
+    vault)   printf '%s\n' "$gateway_vault_image" ;;
+  esac
+}
+secrets_agent_bin() {
+  case $gateway_secrets_backend in
+    openbao) printf 'bao\n' ;;
+    vault)   printf 'vault\n' ;;
+  esac
+}
+
+# Header name and value (an OpenBao Agent template) for route $1
+route_auth() {
+  local i=$1 a=${RT_AUTH[$1]} token rest scheme p=${RT_SECRET[$1]} f=${RT_FIELD[$1]}
+  if [[ "$gateway_secrets_backend" == file ]]; then
+    # Placeholders filled in by render.jq inside the gateway
+    case $a in
+      '') auth_header= auth_value= ;;
+      bearer) auth_header=Authorization auth_value="Bearer <<S|$p|$f>>" ;;
+      header:*)
+        rest=${a#header:}; auth_header=${rest%%:*}; scheme=
+        [[ "$rest" == *:* ]] && scheme="${rest#*:} "
+        auth_value="$scheme<<S|$p|$f>>" ;;
+      basic:*)       auth_header=Authorization auth_value="Basic <<B|$p|${a#basic:}|$f>>" ;;
+      basic-field:*) auth_header=Authorization auth_value="Basic <<BF|$p|${a#basic-field:}|$f>>" ;;
+    esac
+    return
+  fi
+  token="{{ .Data.data.${RT_FIELD[i]} | trimSpace }}"
+  case $a in
+    '') auth_header= auth_value=; return ;;
+    bearer) auth_header=Authorization auth_value="Bearer $token" ;;
+    header:*)
+      rest=${a#header:}; auth_header=${rest%%:*}; scheme=
+      [[ "$rest" == *:* ]] && scheme="${rest#*:} "
+      auth_value="$scheme$token" ;;
+    basic:*)
+      auth_header=Authorization
+      auth_value="Basic {{ printf \"%s:%s\" \"${a#basic:}\" (.Data.data.${RT_FIELD[i]} | trimSpace) | base64Encode }}" ;;
+    basic-field:*)
+      auth_header=Authorization
+      auth_value="Basic {{ printf \"%s:%s\" (.Data.data.${a#basic-field:} | trimSpace) (.Data.data.${RT_FIELD[i]} | trimSpace) | base64Encode }}" ;;
+  esac
+  auth_value="{{ with secret \"${RT_SECRET[i]}\" }}$auth_value{{ end }}"
+}
+
+# Caddy snippet for route $1. Caddy upstream addresses cannot carry a
+# path, so an upstream path prefix is added with a rewrite.
+route_snippet() {
+  local i=$1 up=${RT_UP[$1]%/} hostpart prefix h sn
+  sn=r_${RT_NAME[i]//-/_}
   hostpart=${up#*://}; hostpart=${hostpart%%/*}
   prefix=${up#*://"$hostpart"}
-  value=$(bao_secret_ref "$gateway_anthropic_secret")
-  [[ -n "$gateway_anthropic_auth_scheme" ]] && value="$gateway_anthropic_auth_scheme $value"
-  printf '\n(anthropic) {\n'
-  printf '\turi strip_prefix /anthropic\n'
+  route_auth "$i"
+  printf '\n(%s) {\n' "$sn"
+  printf '\turi strip_prefix /%s\n' "${RT_NAME[i]}"
   [[ -n "$prefix" ]] && printf '\trewrite * %s{uri}\n' "$prefix"
   printf '\treverse_proxy %s://%s {\n' "${up%%://*}" "$hostpart"
   # For https Caddy already sends the upstream's own Host; for http it would not
   [[ "$up" == http://* ]] && printf '\t\theader_up Host {upstream_hostport}\n'
-  # Setting the credential header replaces whatever the client sent in it;
-  # remove the other usual credential header so no placeholder leaks through.
-  # (Never delete and set the same header: the order Caddy applies them in
-  # would decide whether the key survives.)
-  local h=${gateway_anthropic_auth_header,,}
-  [[ "$h" != authorization ]] && printf '\t\theader_up -Authorization\n'
-  [[ "$h" != x-api-key ]] && printf '\t\theader_up -X-Api-Key\n'
-  printf '\t\theader_up %s "%s"\n' "$gateway_anthropic_auth_header" "$value"
-  if [[ -n "$gateway_anthropic_cacert" && "$up" == https://* ]]; then
+  # Drop whatever credentials the client sent, except the header set below
+  # (setting it replaces the client's value; never delete and set the same
+  # header, or the order Caddy applies them in decides what survives)
+  for h in Authorization X-Api-Key Proxy-Authorization Cookie; do
+    [[ "${h,,}" != "${auth_header,,}" ]] && printf '\t\theader_up -%s\n' "$h"
+  done
+  [[ -n "$auth_header" ]] && printf '\t\theader_up %s "%s"\n' "$auth_header" "$auth_value"
+  if [[ -n "${RT_CACERT[i]}" && "$up" == https://* ]]; then
     printf '\t\ttransport http {\n'
-    printf '\t\t\ttls_trust_pool file /etc/gateway/anthropic-ca.pem\n'
+    printf '\t\t\ttls_trust_pool file /etc/gateway/ca-%s.pem\n' "${RT_NAME[i]}"
     printf '\t\t}\n'
   fi
-  printf '\t\t# Stream server-sent events without buffering\n'
+  printf '\t\t# Stream responses (server-sent events) without buffering\n'
   printf '\t\tflush_interval -1\n'
-  printf '\t}\n'
-  printf '}\n'
+  printf '\t}\n}\n'
 }
 
-bao_secret_ref() {
-  printf '{{ with secret "%s" }}{{ .Data.data.%s | trimSpace }}{{ end }}' "$1" "$gateway_secret_field"
+# The whole Caddyfile template, from the parsed routes
+write_caddyfile_template() {
+  local i sn m entry allows=()
+  {
+    printf '# Generated by %s from gateway_routes; regenerated on every gateway update.\n' "$progname"
+    printf '{\n\tauto_https off\n\tadmin localhost:2019\n}\n'
+    for i in "${!RT_NAME[@]}"; do
+      route_snippet "$i"
+    done
+    printf '\nhttp://:%s {\n' "$gateway_port"
+    printf '\t# Listen only on the internal (sandbox) network\n'
+    printf '\tbind %s\n\tlog\n\n' "$gateway_ip"
+    printf '\t# Refuse ".." path segments, raw or %%2e-encoded, so no request can\n'
+    printf '\t# step outside the paths a route allows\n'
+    printf '\t@traversal expression `{http.request.uri}.matches("(?i)(^|/)(\\\\.|%%2e){2}(/|%%2f|\\\\?|#|$)")`\n'
+    printf '\thandle @traversal {\n\t\trespond "path not allowed by %s gateway" 400\n\t}\n' "$progname"
+    for i in "${!RT_NAME[@]}"; do
+      sn=r_${RT_NAME[i]//-/_}
+      local -A paths=()
+      IFS=, read -ra allows <<< "${RT_ALLOW[i]}"
+      for entry in "${allows[@]}"; do
+        paths[${entry%%:*}]+=" /${RT_NAME[i]}${entry#*:}"
+      done
+      printf '\n\t# --- route %s -> %s ---\n' "${RT_NAME[i]}" "${RT_UP[i]}"
+      for m in "${!paths[@]}"; do
+        printf '\t@%s_%s {\n' "$sn" "${m,,}"
+        [[ "$m" != ANY ]] && printf '\t\tmethod %s\n' "$m"
+        printf '\t\tpath%s\n\t}\n' "${paths[$m]}"
+        printf '\thandle @%s_%s {\n\t\timport %s\n\t}\n' "$sn" "${m,,}" "$sn"
+      done
+      unset paths
+    done
+    printf '\n\thandle {\n\t\trespond "blocked by %s gateway" 403\n\t}\n}\n' "$progname"
+  } > "$gateway_dir"/etc/Caddyfile.tmpl
+}
+
+# Per-route CAs for privately signed upstreams
+copy_route_cas() {
+  local i
+  rm -f -- "$gateway_dir"/etc/ca-*.pem
+  for i in "${!RT_NAME[@]}"; do
+    if [[ -n "${RT_CACERT[i]}" ]]; then
+      cp -- "${RT_CACERT[i]}" "$gateway_dir/etc/ca-${RT_NAME[i]}.pem" || exit 1
+    fi
+  done
+}
+
+# Warn when squid would let the sandbox reach a route's host directly:
+# that bypasses the gateway's allowlist (and lets the agent bring its own
+# credentials to that service)
+warn_squid_bypass() {
+  local conf=$HOME/.config/$progname/squid.conf d i host
+  [[ -r "$conf" ]] || return 0
+  while read -r d; do
+    for i in "${!RT_NAME[@]}"; do
+      host=${RT_UP[i]#*://}; host=${host%%/*}; host=${host%%:*}
+      if [[ "$d" == "$host" || ( "$d" == .* && ( "$host" == *"$d" || ".$host" == "$d" ) ) ]]; then
+        echo "Warning: squid.conf allows $d, so the sandbox can reach route '${RT_NAME[i]}' ($host) directly, bypassing the gateway" >&2
+      fi
+    done
+  done < <(sed -nE 's/^[[:space:]]*acl[[:space:]]+[^[:space:]]+[[:space:]]+dstdomain[[:space:]]+(-n[[:space:]]+)?//p' "$conf" |
+           tr ' \t' '\n\n' | grep -v '^$')
+}
+
+# Refuse config that would put a credential into the sandbox. $@: files or dirs
+scan_for_secrets() {
+  local hits
+  hits=$(grep -rlE 'sk-ant-[A-Za-z0-9_-]{10}|gh[opsu]_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|glpat-[A-Za-z0-9_-]{15}|xox[abprs]-[A-Za-z0-9-]{10}|ATATT[A-Za-z0-9_=-]{20}|A[KS]IA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"oauthAccount"|"primaryApiKey"' "$@" 2>/dev/null)
+  if [[ -n "$hits" ]]; then
+    echo "Error: these files would be readable in the sandbox but contain what looks like a token or key:" >&2
+    printf '%s\n' "$hits" | sed 's/^/  /' >&2
+    return 1
+  fi
+}
+
+has_route() {
+  local n
+  for n in "${RT_NAME[@]}"; do [[ "$n" == "$1" ]] && return 0; done
+  return 1
+}
+
+# Agent configuration lives in ~/.config/$progname/agents and is yours to
+# edit; @GATEWAY@ becomes the gateway's URL. Starter files are written once,
+# when missing, and never overwritten. The Anthropic provider entries assume
+# a route named "anthropic"; add your other providers (llama-server, ...)
+# yourself.
+write_default_agent_templates() {
+  local f
+  mkdir -p -- "$agents_dir" || exit 1
+
+  f=$agents_dir/claude-managed-settings.json
+  if [[ ! -e "$f" ]]; then
+    cat > "$f" <<'EOF'
+{
+  "apiKeyHelper": "echo agent-sandbox-placeholder",
+  "allowedProviders": ["customEndpoint"],
+  "env": {
+    "ANTHROPIC_BASE_URL": "@GATEWAY@/anthropic",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+  }
+}
+EOF
+    echo "Created $f (Claude Code's managed settings)" >&2
+  fi
+
+  f=$agents_dir/opencode.json
+  if [[ ! -e "$f" ]]; then
+    {
+      printf '{\n'
+      printf '  "$schema": "https://opencode.ai/config.json",\n'
+      printf '  "share": "disabled",\n'
+      printf '  "instructions": ["/opt/sandbox-config/AGENTS.md"],\n'
+      printf '  "provider": {'
+      if has_route anthropic; then
+        printf '\n    "anthropic": {\n'
+        printf '      "options": { "baseURL": "@GATEWAY@/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n'
+        printf '    }\n  '
+      fi
+      printf '}\n}\n'
+    } > "$f"
+    echo "Created $f (keep the share and instructions lines)" >&2
+  fi
+
+  f=$agents_dir/pi-models.json
+  if [[ ! -e "$f" ]]; then
+    {
+      printf '{\n  "providers": {'
+      if has_route anthropic; then
+        printf '\n    "anthropic": {\n'
+        printf '      "baseUrl": "@GATEWAY@/anthropic",\n'
+        printf '      "apiKey": "agent-sandbox-placeholder"\n'
+        printf '    }\n  '
+      fi
+      printf '}\n}\n'
+    } > "$f"
+    echo "Created $f (pi's models.json)" >&2
+  fi
+}
+
+# Install the agent configuration into the read-only mounts
+install_agent_configs() {
+  local base=http://$gateway_ip:$gateway_port src dst
+  local -a pairs=(
+    "claude-managed-settings.json:$HOME/.config/$progname/claude-managed/managed-settings.json"
+    "claude-managed-mcp.json:$HOME/.config/$progname/claude-managed/managed-mcp.json"
+    "opencode.json:$HOME/.config/$progname/vm-config/opencode.json"
+    "pi-models.json:$HOME/.config/$progname/vm-config/pi-models.json"
+  )
+  scan_for_secrets "$agents_dir" "$HOME"/.config/"$progname"/instructions.md || exit 1
+  for src in "${pairs[@]}"; do
+    dst=${src#*:} src=$agents_dir/${src%%:*}
+    if [[ ! -e "$src" ]]; then
+      rm -f -- "$dst"          # optional files (managed-mcp) that you removed
+      continue
+    fi
+    sed "s|@GATEWAY@|$base|g" -- "$src" > "$dst" || exit 1
+    if command -v jq &>/dev/null && ! jq -e . "$dst" &>/dev/null; then
+      echo "Error: $src is not valid JSON" >&2; exit 1
+    fi
+  done
+}
+
+# git URL rewrites for routes with git=, as GIT_CONFIG_* environment
+# (takes precedence over any repo's own config)
+git_env_args() {
+  local base=http://$gateway_ip:$gateway_port i n=0 g gits=()
+  git_env=()
+  for i in "${!RT_NAME[@]}"; do
+    IFS=, read -ra gits <<< "${RT_GIT[i]}"
+    for g in "${gits[@]}"; do
+      git_env+=(-e "GIT_CONFIG_KEY_$n=url.$base/${RT_NAME[i]}/.insteadOf" -e "GIT_CONFIG_VALUE_$n=$g")
+      n=$((n + 1))
+    done
+  done
+  (( n > 0 )) && git_env+=(-e "GIT_CONFIG_COUNT=$n")
+  return 0
+}
+
+# sandbox_env as podman arguments
+sandbox_env_args() {
+  local base=http://$gateway_ip:$gateway_port kv
+  env_args=()
+  for kv in "${sandbox_env[@]}"; do
+    env_args+=(-e "${kv//@GATEWAY@/$base}")
+  done
 }
 
 update_gateway_files() {
   mkdir -p -- "$gateway_dir"/build "$gateway_dir"/etc/approle || exit 1
   chmod 700 -- "$gateway_dir"/etc/approle
 
-  # --- Image: Caddy plus the bao binary from the OpenBao image ---
-  sed -E 's/^ {4}//' > "$gateway_dir"/build/Containerfile <<'EOF'
-    ARG OPENBAO_IMAGE=quay.io/openbao/openbao:latest
-    ARG CADDY_IMAGE=docker.io/library/caddy:2-alpine
-    FROM ${OPENBAO_IMAGE} AS bao
-    FROM ${CADDY_IMAGE}
-    COPY --from=bao /usr/bin/bao /usr/local/bin/bao
-    COPY entrypoint.sh /usr/local/bin/gateway-entrypoint
-    # Fails the build early if the bao binary does not run on this base
-    RUN chmod 755 /usr/local/bin/gateway-entrypoint && bao version
-    ENTRYPOINT ["/usr/local/bin/gateway-entrypoint"]
-    CMD []
-EOF
+  # --- Image: Caddy, jq (file backend) and, for openbao/vault, the agent
+  # binary copied from that project's own image, wherever it keeps it ---
+  local agent_image agent_bin
+  agent_image=$(secrets_agent_image) agent_bin=$(secrets_agent_bin)
+  {
+    printf 'ARG CADDY_IMAGE=docker.io/library/caddy:2-alpine\n'
+    if [[ -n "$agent_image" ]]; then
+      printf 'FROM %s AS secrets\n' "$agent_image"
+      printf 'USER root\n'
+      printf 'RUN cp "$(command -v %s)" /secrets-agent\n' "$agent_bin"
+    fi
+    printf 'FROM ${CADDY_IMAGE}\n'
+    printf 'RUN apk add --no-cache jq\n'
+    [[ -n "$agent_image" ]] && printf 'COPY --from=secrets /secrets-agent /usr/local/bin/secrets-agent\n'
+    printf 'COPY entrypoint.sh /usr/local/bin/gateway-entrypoint\n'
+    if [[ -n "$agent_image" ]]; then
+      printf '# Fails the build early if the agent binary does not run on this base\n'
+      printf 'RUN chmod 755 /usr/local/bin/gateway-entrypoint && secrets-agent version\n'
+    else
+      printf 'RUN chmod 755 /usr/local/bin/gateway-entrypoint\n'
+    fi
+    printf 'ENTRYPOINT ["/usr/local/bin/gateway-entrypoint"]\n'
+    printf 'CMD []\n'
+  } > "$gateway_dir"/build/Containerfile
 
   sed -E 's/^ {4}//' > "$gateway_dir"/build/entrypoint.sh <<'EOF'
     #!/bin/sh
-    # OpenBao Agent fetches the API keys and renders Caddy's config;
-    # Caddy serves it and reloads (--watch) whenever the agent re-renders.
-    # If either process dies, exit so systemd restarts the container.
+    # Renders Caddy's config with the credentials filled in, then runs Caddy,
+    # which reloads (--watch) whenever the config is re-rendered.
+    #   openbao/vault: the secrets agent logs in, fetches and re-renders
+    #   file:          render.jq fills in /etc/gateway-secrets.json, and
+    #                  re-renders when that file changes
+    # If the renderer or Caddy dies, exit so systemd restarts the container.
     set -u
     bao_pid=
     caddy_pid=
     stop() { kill $bao_pid $caddy_pid 2>/dev/null; exit 0; }
     trap stop TERM INT
 
-    bao agent -config=/etc/gateway/agent.hcl &
-    bao_pid=$!
+    render_file() {
+      if jq -r --rawfile t /etc/gateway/Caddyfile.tmpl -f /etc/gateway/render.jq \
+            /etc/gateway-secrets.json > /run/gateway/Caddyfile.new; then
+        chmod 600 /run/gateway/Caddyfile.new
+        mv -f /run/gateway/Caddyfile.new /run/gateway/Caddyfile
+      else
+        rm -f /run/gateway/Caddyfile.new
+        echo "gateway: could not fill in the secrets; keeping the previous config" >&2
+        return 1
+      fi
+    }
+
+    if [ "${SECRETS_BACKEND:-openbao}" = file ]; then
+      render_file || exit 1
+      (
+        last=$(stat -c %Y /etc/gateway-secrets.json 2>/dev/null)
+        while sleep 5; do
+          now=$(stat -c %Y /etc/gateway-secrets.json 2>/dev/null)
+          if [ "$now" != "$last" ]; then
+            last=$now
+            render_file && echo "gateway: secrets file changed; config re-rendered" >&2
+          fi
+        done
+      ) &
+      bao_pid=$!
+    else
+      secrets-agent agent -config=/etc/gateway/agent.hcl &
+      bao_pid=$!
+    fi
 
     i=0
     while [ ! -s /run/gateway/Caddyfile ]; do
       if ! kill -0 "$bao_pid" 2>/dev/null; then
-        echo "gateway: bao agent exited before rendering the config" >&2
+        echo "gateway: the secrets agent exited before rendering the config" >&2
         exit 1
       fi
       i=$((i + 1))
       if [ "$i" -gt 600 ]; then
-        echo "gateway: timed out waiting for secrets from OpenBao" >&2
+        echo "gateway: timed out waiting for secrets" >&2
         exit 1
       fi
       sleep 0.1
@@ -442,7 +837,7 @@ EOF
     while kill -0 "$bao_pid" 2>/dev/null && kill -0 "$caddy_pid" 2>/dev/null; do
       sleep 2
     done
-    echo "gateway: bao agent or caddy exited; stopping" >&2
+    echo "gateway: the secrets renderer or caddy exited; stopping" >&2
     kill $bao_pid $caddy_pid 2>/dev/null
     exit 1
 EOF
@@ -472,92 +867,31 @@ EOF
     }
 EOF
 
-  {
-    sed -E 's/^ {6}//' <<EOF
-      # Generated by $progname; regenerated on every gateway update.
-      {
-       auto_https off
-       admin localhost:2019
-      }
+  # Caddy's config, from gateway_routes (keys filled in by OpenBao Agent)
+  write_caddyfile_template
+  copy_route_cas
 
-EOF
-    anthropic_snippet
-    if [[ -n "$gateway_llama_upstream" ]]; then
-      sed -E 's/^ {6}//' <<EOF
+  # The file backend's renderer (unused by openbao/vault)
+  cat > "$gateway_dir"/etc/render.jq <<'GW_RENDER_EOF'
+# Input: secrets.json. $t: the template. Placeholders (generated by agent-sandbox):
+#   <<S|secret|field>>             the value
+#   <<B|secret|user|field>>        base64("user:" + value)
+#   <<BF|secret|userfield|field>>  base64(value of userfield + ":" + value)
+. as $s
+| def val($p; $f):
+    ($s[$p][$f] // error("secrets.json has no \"\($f)\" in \"\($p)\""))
+    | if type == "string" then . else tostring end
+    | gsub("^\\s+|\\s+$"; "");
+  $t
+| gsub("<<S\\|(?<p>[^|>]+)\\|(?<f>[A-Za-z0-9_]+)>>"; val(.p; .f))
+| gsub("<<B\\|(?<p>[^|>]+)\\|(?<u>[^|>]+)\\|(?<f>[A-Za-z0-9_]+)>>"; ("\(.u):" + val(.p; .f)) | @base64)
+| gsub("<<BF\\|(?<p>[^|>]+)\\|(?<u>[A-Za-z0-9_]+)\\|(?<f>[A-Za-z0-9_]+)>>"; (val(.p; .u) + ":" + val(.p; .f)) | @base64)
+GW_RENDER_EOF
 
-      (llama) {
-       uri strip_prefix /llama
-       reverse_proxy $gateway_llama_upstream {
-           header_up Host {upstream_hostport}
-           header_up -X-Api-Key
-           header_up Authorization "Bearer $(bao_secret_ref "$gateway_llama_secret")"
-           flush_interval -1
-       }
-      }
-EOF
-    fi
-    sed -E 's/^ {6}//' <<EOF
-
-      http://:$gateway_port {
-       # Listen only on the internal (sandbox) network
-       bind $gateway_ip
-       log
-
-       # --- Anthropic: only the endpoints Claude Code and the SDKs use ---
-       @anthropic_post {
-           method POST
-           path /anthropic/v1/messages /anthropic/v1/messages/count_tokens
-       }
-       @anthropic_get {
-           method GET
-           path /anthropic/v1/models /anthropic/v1/models/*
-       }
-       handle @anthropic_post {
-           import anthropic
-       }
-       handle @anthropic_get {
-           import anthropic
-       }
-EOF
-    if [[ -n "$gateway_llama_upstream" ]]; then
-      sed -E 's/^ {6}//' <<EOF
-
-       # --- llama-server: inference endpoints only (no /slots, /props, ...) ---
-       @llama_post {
-           method POST
-           path /llama/v1/chat/completions /llama/v1/completions /llama/v1/embeddings /llama/v1/messages /llama/v1/messages/count_tokens
-       }
-       @llama_get {
-           method GET
-           path /llama/v1/models /llama/health
-       }
-       handle @llama_post {
-           import llama
-       }
-       handle @llama_get {
-           import llama
-       }
-EOF
-    fi
-    sed -E 's/^ {6}//' <<EOF
-
-       handle {
-           respond "blocked by $progname gateway" 403
-       }
-      }
-EOF
-  } > "$gateway_dir"/etc/Caddyfile.tmpl
-
-  # CA for a privately signed Anthropic-format upstream
-  rm -f -- "$gateway_dir"/etc/anthropic-ca.pem
-  if [[ -n "$gateway_anthropic_cacert" ]]; then
-    cp -- "$gateway_anthropic_cacert" "$gateway_dir"/etc/anthropic-ca.pem || exit 1
-  fi
-
-  # CA for a privately signed OpenBao server
+  # CA for a privately signed OpenBao/Vault server
   rm -f -- "$gateway_dir"/etc/ca.pem
-  if [[ -n "$gateway_bao_cacert" ]]; then
-    cp -- "$gateway_bao_cacert" "$gateway_dir"/etc/ca.pem || exit 1
+  if [[ "$gateway_secrets_backend" != file && -n "$gateway_secrets_cacert" ]]; then
+    cp -- "$gateway_secrets_cacert" "$gateway_dir"/etc/ca.pem || exit 1
   fi
 }
 
@@ -574,11 +908,16 @@ update_gateway_quadlet() {
     printf 'Network=%s-internal.network:ip=%s\n' "$progname" "$gateway_ip"
     printf 'Network=%s-egress.network\n' "$progname"
     printf 'Volume=%%h/.config/%s/gateway/etc:/etc/gateway:ro\n' "$progname"
-    printf 'Environment=BAO_ADDR=%s\n' "$gateway_bao_addr"
-    printf 'Environment=VAULT_ADDR=%s\n' "$gateway_bao_addr"
-    if [[ -n "$gateway_bao_cacert" ]]; then
-      printf 'Environment=BAO_CACERT=/etc/gateway/ca.pem\n'
-      printf 'Environment=VAULT_CACERT=/etc/gateway/ca.pem\n'
+    printf 'Environment=SECRETS_BACKEND=%s\n' "$gateway_secrets_backend"
+    if [[ "$gateway_secrets_backend" == file ]]; then
+      printf 'Volume=%s:/etc/gateway-secrets.json:ro\n' "$(realpath -- "$gateway_secrets_file")"
+    else
+      printf 'Environment=BAO_ADDR=%s\n' "$gateway_secrets_addr"
+      printf 'Environment=VAULT_ADDR=%s\n' "$gateway_secrets_addr"
+      if [[ -n "$gateway_secrets_cacert" ]]; then
+        printf 'Environment=BAO_CACERT=/etc/gateway/ca.pem\n'
+        printf 'Environment=VAULT_CACERT=/etc/gateway/ca.pem\n'
+      fi
     fi
     printf 'Tmpfs=/run/gateway:rw,size=1m,mode=0700\n'
     printf 'Tmpfs=/data:rw,size=10m\n'
@@ -615,14 +954,6 @@ wait_for_gateway() {
   echo "Error: the credential gateway did not come up. Check:" >&2
   echo "  journalctl --user -u $progname-gateway -n 50" >&2
   return 1
-}
-
-# claude_env as extra JSON members (validated in check_gateway_config)
-claude_env_json() {
-  local kv
-  for kv in "${claude_env[@]}"; do
-    printf ',\n    "%s": "%s"' "${kv%%=*}" "${kv#*=}"
-  done
 }
 
 update_vm_config() {
@@ -662,39 +993,9 @@ SANDBOX_INSTR_EOF
   fi
   cp -- "$HOME"/.config/"$progname"/vm-config/AGENTS.md "$HOME"/.config/"$progname"/claude-managed/CLAUDE.md || exit 1
 
-  cat > "$HOME"/.config/"$progname"/claude-managed/managed-settings.json <<EOF
-{
-  "apiKeyHelper": "echo agent-sandbox-placeholder",
-  "allowedProviders": ["customEndpoint"],
-  "env": {
-    "ANTHROPIC_BASE_URL": "$base/anthropic",
-    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
-  }
-}
-EOF
-
-  if [[ -r "$HOME"/.config/"$progname"/pi-models.json ]]; then
-    cp -- "$HOME"/.config/"$progname"/pi-models.json "$HOME"/.config/"$progname"/vm-config/pi-models.json || exit 1
-  else
-    {
-      printf '{\n'
-      printf '  "providers": {\n'
-      printf '    "anthropic": {\n'
-      printf '      "baseUrl": "%s/anthropic",\n' "$base"
-      printf '      "apiKey": "agent-sandbox-placeholder"\n'
-      if [[ -n "$gateway_llama_upstream" ]]; then
-        printf '    },\n'
-        printf '    "llama-cpp": {\n'
-        printf '      "baseUrl": "%s/llama/v1",\n' "$base"
-        printf '      "api": "openai-completions",\n'
-        printf '      "apiKey": "agent-sandbox-placeholder",\n'
-        printf '      "models": [ { "id": "%s", "name": "%s" } ]\n' "$gateway_llama_model" "$gateway_llama_model"
-      fi
-      printf '    }\n'
-      printf '  }\n'
-      printf '}\n'
-    } > "$HOME"/.config/"$progname"/vm-config/pi-models.json
-  fi
+  # Agent configuration: your files in ~/.config/$progname/agents
+  write_default_agent_templates
+  install_agent_configs
 
   cat > "$HOME"/.config/"$progname"/vm-config/init.sh <<'EOF'
 #!/usr/bin/env bash
@@ -737,49 +1038,54 @@ if [[ -r /opt/sandbox-config/AGENTS.md ]] && mkdir -p -- "$pi_dir" 2>/dev/null; 
 fi
 exec "$@"
 EOF
-
-  # opencode (OPENCODE_CONFIG points here)
-  {
-    printf '{\n'
-    printf '  "$schema": "https://opencode.ai/config.json",\n'
-    printf '  "share": "disabled",\n'
-    printf '  "instructions": ["/opt/sandbox-config/AGENTS.md"],\n'
-    printf '  "provider": {\n'
-    printf '    "anthropic": {\n'
-    printf '      "options": { "baseURL": "%s/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n' "$base"
-    if [[ -n "$gateway_llama_upstream" ]]; then
-      printf '    },\n'
-      printf '    "llama": {\n'
-      printf '      "npm": "@ai-sdk/openai-compatible",\n'
-      printf '      "name": "llama-server",\n'
-      printf '      "options": { "baseURL": "%s/llama/v1", "apiKey": "agent-sandbox-placeholder" },\n' "$base"
-      printf '      "models": { "%s": { "name": "%s" } }\n' "$gateway_llama_model" "$gateway_llama_model"
-    fi
-    printf '    }\n'
-    printf '  }\n'
-    printf '}\n'
-  } > "$HOME"/.config/"$progname"/vm-config/opencode.json
 }
 
 # Set up (if needed) and start the gateway; $1=force regenerates everything
 ensure_gateway() {
-  local force=${1:-}
+  local force=${1:-} changed= want have sum running
+  local seen=$gateway_dir/.secrets-file-seen quadlet=$HOME/.config/containers/systemd/$progname-gateway.container
   check_gateway_config || exit 1
-  if [[ -z "$force" &&
-        "$(podman container inspect -f '{{.State.Running}}' "$progname"-gateway 2>/dev/null)" == true ]]; then
+  warn_squid_bypass
+  mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
+
+  # Regenerate everything the gateway is built and configured from (cheap),
+  # then act only if it differs from what the running gateway was started
+  # with. So any config change (routes, backend, CAs, AppRole files) takes
+  # effect at the next launch, without -G.
+  update_gateway_files
+  update_gateway_quadlet
+  sum=$( { find "$gateway_dir"/etc "$gateway_dir"/build -type f ! -name .agent-image -print0 |
+             sort -z | xargs -0 cat; cat -- "$quadlet"; } | sha256sum)
+  [[ "$sum" != "$(cat -- "$gateway_dir"/.applied 2>/dev/null)" ]] && changed=1
+  # File backend: restart when secrets.json changed since the gateway last
+  # loaded it (an editor that saves by replacing the file isn't visible
+  # through the container's mount until then)
+  if [[ "$gateway_secrets_backend" == file && ( ! -e "$seen" || "$gateway_secrets_file" -nt "$seen" ) ]]; then
+    changed=1
+  fi
+  running=$(podman container inspect -f '{{.State.Running}}' "$progname"-gateway 2>/dev/null)
+  if [[ -z "$force" && -z "$changed" && "$running" == true ]]; then
     return 0
   fi
-  mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
-  update_gateway_files
-  if [[ -n "$force" ]] || ! podman image exists localhost/"$progname"-gateway:latest; then
+  [[ -n "$changed" && "$running" == true ]] && echo "Gateway configuration changed; restarting the gateway" >&2
+
+  # Rebuild when asked, when there is no image, or when it was built for a
+  # different secrets agent
+  want=$(secrets_agent_image)
+  have=$(cat -- "$gateway_dir"/build/.agent-image 2>/dev/null)
+  if [[ -n "$force" ]] || ! podman image exists localhost/"$progname"-gateway:latest ||
+     [[ -n "$want" && "$want" != "$have" ]]; then
     build_gateway || { echo "Error: could not build the gateway image" >&2; exit 1; }
+    printf '%s\n' "$want" > "$gateway_dir"/build/.agent-image
   fi
-  update_gateway_quadlet
   /usr/lib/systemd/system-generators/podman-system-generator --user "$HOME"/.config/systemd/user
   systemctl --user daemon-reload
   systemctl --user enable "$progname"-gateway.service 2>/dev/null
   systemctl --user restart "$progname"-gateway.service
   wait_for_gateway || exit 1
+  printf '%s\n' "$sum" > "$gateway_dir"/.applied
+  [[ "$gateway_secrets_backend" == file ]] && touch -- "$seen"
+  return 0
 }
 
 # shellcheck disable=1090
@@ -810,7 +1116,7 @@ usage() {
   echo "  -Q      : (re-)install quadlet/service file from template"
   echo "  -S      : (re-)install squid config file from template"
   echo "  -R      : discard agent's saved changes to workspace"
-  echo "  -G      : regenerate, rebuild, and restart credential gateway"
+  echo "  -G      : rebuild and restart the credential gateway (config changes apply on their own)"
   echo "  -b      : (re-)build the container"
   echo "  -c      : run with claude"
   echo "  -o      : run with opencode"
@@ -1096,10 +1402,7 @@ check_skel() {
     echo "Everything in it is copied into every sandbox home, where the agent can read it." >&2
     return 1
   fi
-  if grep -rlqE '"oauthAccount"|"primaryApiKey"|sk-ant-' "$skel_dir" 2>/dev/null; then
-    echo "Error: a file in $skel_dir contains an account token or API key (oauthAccount, primaryApiKey or sk-ant-)." >&2
-    return 1
-  fi
+  scan_for_secrets "$skel_dir"
 }
 check_skel || exit 1
 
@@ -1172,6 +1475,10 @@ while podman container exists "$sandbox_name" &>/dev/null; do
   sandbox_name=$sandbox_name_base-$RANDOM
 done
 
+# Environment from gateway_routes (git= rewrites) and sandbox_env
+git_env_args
+sandbox_env_args
+
 # Lock overlay_dir
 exec {overlay_lock}>"$overlay_lock_file"
 if ! flock -n "$overlay_lock"; then
@@ -1214,9 +1521,10 @@ podman run -it --rm \
   -e https_proxy=http://192.0.2.2:3128 \
   -e no_proxy=localhost,127.0.0.1,$gateway_ip \
   -e NO_PROXY=localhost,127.0.0.1,$gateway_ip \
-  -e ANTHROPIC_BASE_URL=http://$gateway_ip:$gateway_port/anthropic \
   -e OPENCODE_CONFIG=/opt/sandbox-config/opencode.json \
   -e NODE_USE_ENV_PROXY=1 \
+  "${git_env[@]}" \
+  "${env_args[@]}" \
   "${podman_args[@]}" \
   "$progname" "${cmd[@]}" {overlay_lock}>&-
 
