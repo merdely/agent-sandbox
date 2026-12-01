@@ -74,7 +74,7 @@ update_squid_conf() {
     # acl agent_https_allowed dstdomain -n .DOMAIN
 
     # Empty acl to start
-    acl agent_https_allowed
+    acl agent_https_allowed dstdomain -n .invalid
 
     # Model and service APIs are reached through the credential gateway
     # (gateway_routes), never from here: listing their hosts would let the
