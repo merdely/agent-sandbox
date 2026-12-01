@@ -16,127 +16,271 @@ if [[ "$(crun --version)" != *LIBKRUN* ]]; then
   exit 1
 fi
 
-update_quadlet() {
-  if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
-    {
-      printf '[Unit]\n'
-      printf 'Description=Squid egress proxy for %s sandboxes\n' "$progname"
-      printf 'After=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
-      printf 'Requires=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
-      printf 'Documentation=https://man.squid-cache.org/Doc/Config/\n'
-      printf '\n'
-      printf '[Container]\n'
-      printf 'ContainerName=%s-squid\n' "$progname"
-      printf 'Image=docker.io/ubuntu/squid:latest\n'
-      printf 'Network=%s-internal.network:ip=192.0.2.2\n' "$progname"
-      printf 'Network=%s-egress.network\n' "$progname"
-      printf 'Volume=%%h/.config/%s/squid.conf:/etc/squid/squid.conf:ro\n' "$progname"
-      printf 'ReadOnly=true\n'
-      printf 'NoNewPrivileges=true\n'
-      printf 'DropCapability=ALL\n'
-      printf 'AddCapability=SETUID SETGID CHOWN DAC_OVERRIDE\n'
-      printf 'Memory=50M\n'
-      printf 'SeccompProfile=/usr/share/containers/seccomp.json\n'
-      printf 'Tmpfs=/run\n'
-      printf 'Tmpfs=/var/log/squid\n'
-      printf 'Tmpfs=/var/spool/squid\n'
-      printf '\n'
-      printf '[Service]\n'
-      printf 'Restart=on-failure\n'
-      printf 'RestartSec=10\n'
-      printf 'TimeoutStartSec=900\n'
-      printf 'TimeoutStopSec=30\n'
-      printf 'LimitNOFILE=65535\n'
-      printf 'LimitNPROC=1000\n'
-      printf '\n'
-      printf '[Install]\n'
-      printf 'WantedBy=default.target\n'
-    } > "$HOME"/.config/containers/systemd/"$progname"-squid.container
-  fi
-  update_service_files
-}
+## Egress proxy (squid)
+#
+# Everything here is generated into $squid_dir from egress_allow,
+# egress_readonly and egress_max_url in the config; nothing in it is
+# meant to be edited.
+#   egress_allow     HTTPS tunnelled straight through (squid sees only the
+#                    host name)
+#   egress_readonly  HTTPS decrypted by squid (with a CA only the sandboxes
+#                    trust), GET and HEAD only, no request bodies, short URLs,
+#                    only common request headers
+#   -W sandboxes     the egress_readonly rules for every public HTTPS site
+#                    (they get a fixed address in 192.0.2.64/26)
 
+# Run quadlet's generator and reload systemd
 update_service_files() {
-  if $force_update || [[ ! -e "$HOME"/.config/systemd/user/"$progname"-egress-network.service ||
-        ! -e "$HOME"/.config/systemd/user/"$progname"-internal-network.service ||
-        ! -e "$HOME"/.config/systemd/user/"$progname"-squid.service ]]; then
-    /usr/lib/systemd/system-generators/podman-system-generator --user "$HOME"/.config/systemd/user
-    systemctl --user daemon-reload
-  fi
+  /usr/lib/systemd/system-generators/podman-system-generator --user "$HOME"/.config/systemd/user
+  systemctl --user daemon-reload
 }
 
-update_squid_conf() {
-  if $force_update || [[ ! -e "$HOME"/.config/"$progname"/squid.conf ]]; then
-    # squid.conf contents
-    cat <<'EOF' > "$HOME"/.config/"$progname"/squid.conf
-    # Add additional acls here (domains + subdomains must have leading dot)
-    # acl agent_https_allowed dstdomain -n SITE
-    # acl agent_https_allowed dstdomain -n .DOMAIN
-
-    # Empty acl to start
-    acl agent_https_allowed dstdomain -n .invalid
-
-    # Model and service APIs are reached through the credential gateway
-    # (gateway_routes), never from here: listing their hosts would let the
-    # sandbox bypass it.
-    # acl agent_https_allowed dstdomain -n models.dev
-    # acl agent_https_allowed dstdomain -n .opencode.ai
-    # acl agent_https_allowed dstdomain -n pi.dev
-    
-    # acl agent_https_allowed dstdomain -n raw.githubusercontent.com
-    # acl agent_https_allowed dstdomain -n api.github.com
-    # acl agent_https_allowed dstdomain -n github.com
-    # acl agent_https_allowed dstdomain -n archive.ubuntu.com
-    # acl agent_https_allowed dstdomain -n download.docker.com
-    # acl agent_https_allowed dstdomain -n registry.npmjs.org
-
-    # Added sites/domains here:
-
-    acl agent_src src 192.0.2.0/24
-    acl Allowed_Ports port 443
-    acl CONNECT method CONNECT
-    acl to_ip_literal url_regex -i ^\[?[0-9a-f.:]+\]?:[0-9]+$
-
-    # Set up for connections to local llama-server
-    # acl agent_llama_host dstdomain -n host.containers.internal
-    # acl agent_llama_port port 9931
-
-    # Block all traffic except from internal network
-    http_access deny !agent_src
-
-    # Allow connections to local llama-server (plain HTTP or CONNECTION)
-    # http_access allow agent_llama_host agent_llama_port
-
-    http_access deny !CONNECT
-    # Block non-HTTPS CONNECT requests
-    http_access deny CONNECT !Allowed_Ports
-    http_access deny CONNECT to_ip_literal
-    # Allow HTTPS CONNECT only to explicitly allowed domains
-    http_access allow CONNECT agent_https_allowed
-    # Block everything else
-    http_access deny all
-
-    # Audit log
-    access_log stdio:/dev/stdout
-    cache_log /dev/stderr
-
-    # Performance and resource limits
-    cache_mem 50MB
-    maximum_object_size_in_memory 8 MB
-
-    # Basic settings
-    http_port 3128
-    cache deny all
-    via off
-    forwarded_for delete
-
-    # Security headers
-    # reply_headers X-Content-Type-Options nosniff
-    # reply_headers X-Frame-Options DENY
-EOF
-    sed -Ei 's/^ {4}//' "$HOME"/.config/"$progname"/squid.conf
-    echo "Restart squid with: podman restart $progname-squid"
+# Domain lists: host.example (that host) or .example (it and subdomains)
+check_egress_config() {
+  local ok=0 d
+  for d in "${egress_allow[@]}" "${egress_readonly[@]}"; do
+    if [[ ! "$d" =~ ^\.?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]]; then
+      echo "Error: egress domain must be host.example or .example: '$d'" >&2; ok=1
+    fi
+  done
+  if [[ ! "$egress_max_url" =~ ^[0-9]+$ ]] || (( egress_max_url < 256 || egress_max_url > 16384 )); then
+    echo "Error: egress_max_url must be a number from 256 to 16384: '$egress_max_url'" >&2; ok=1
   fi
+  return $ok
+}
+
+# A domain list for an acl line; squid needs at least one value
+squid_list() {
+  if (( $# )); then printf '%s' "$*"; else printf '.invalid'; fi
+}
+
+write_squid_build() {
+  cat > "$squid_dir"/build/Containerfile <<'EOF'
+FROM docker.io/library/debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends squid-openssl openssl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -s "$(find /usr/lib -name security_file_certgen -type f | head -n 1)" /usr/local/bin/security_file_certgen \
+    && test -x /usr/local/bin/security_file_certgen
+COPY entrypoint.sh /usr/local/bin/squid-entrypoint
+RUN chmod 755 /usr/local/bin/squid-entrypoint
+ENTRYPOINT ["/usr/local/bin/squid-entrypoint"]
+CMD ["run"]
+EOF
+
+  cat > "$squid_dir"/build/entrypoint.sh <<'EOF'
+#!/bin/sh
+#   gen-ca  write a new CA to /ca (ca.pem, ca.key)
+#   parse   check /etc/squid/squid.conf
+#   run     run squid (default)
+set -eu
+if [ "${1:-run}" = gen-ca ]; then
+  umask 077
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    -subj "/CN=agent-sandbox egress proxy (sandbox use only)" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    -keyout /ca/ca.key -out /ca/ca.pem 2>/dev/null
+  chmod 644 /ca/ca.pem
+  exit 0
+fi
+# squid drops to the proxy user, so give it its own copy of the CA and a
+# fresh certificate cache
+mkdir -p /var/spool/squid/ca
+cp /etc/squid/ca/ca.pem /etc/squid/ca/ca.key /var/spool/squid/ca/
+chmod 600 /var/spool/squid/ca/ca.key
+rm -rf /var/spool/squid/ssl_db
+security_file_certgen -c -s /var/spool/squid/ssl_db -M 16MB >/dev/null
+chown -R proxy:proxy /var/spool/squid
+if [ "${1:-run}" = parse ]; then
+  exec squid -k parse -f /etc/squid/squid.conf
+fi
+exec squid -N -f /etc/squid/squid.conf
+EOF
+}
+
+write_squid_conf() {
+  local allow ro
+  allow=$(squid_list "${egress_allow[@]}")
+  ro=$(squid_list "${egress_readonly[@]}")
+  # shellcheck disable=2016
+  {
+    printf '# Generated by %s from egress_allow, egress_readonly and egress_max_url\n' "$progname"
+    printf '# in ~/.config/%s/config. Changes here are overwritten.\n\n' "$progname"
+    cat <<'EOF'
+http_port 3128 ssl-bump tls-cert=/var/spool/squid/ca/ca.pem tls-key=/var/spool/squid/ca/ca.key generate-host-certificates=on dynamic_cert_mem_cache_size=8MB
+sslcrtd_program /usr/local/bin/security_file_certgen -s /var/spool/squid/ssl_db -M 16MB
+sslcrtd_children 5 startup=1 idle=1
+tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt
+
+acl agent_src src 192.0.2.0/24
+acl web_src src 192.0.2.64/26
+acl CONNECT method CONNECT
+acl https_port port 443
+acl to_ip_literal url_regex -i ^\[?[0-9a-f.:]+\]?:[0-9]+$
+acl to_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::1 fc00::/7 fe80::/10
+EOF
+    printf 'acl full_dst dstdomain -n %s\n' "$allow"
+    printf 'acl full_sni ssl::server_name %s\n' "$allow"
+    printf 'acl ro_dst dstdomain -n %s\n' "$ro"
+    printf 'acl long_url url_regex ^.{%d,}\n' "$((egress_max_url + 1))"
+    cat <<'EOF'
+acl decrypted proto HTTPS
+acl read_methods method GET HEAD
+acl has_body req_header Content-Length [1-9]
+acl chunked req_header Transfer-Encoding .
+acl step1 at_step SslBump1
+
+# Only the sandbox network
+http_access deny !agent_src
+
+# Tunnels: HTTPS only, never to IP addresses. Private addresses are refused
+# for -W sandboxes; that check needs a DNS lookup, so it comes after
+# web_src, and other sandboxes' requests never cause one.
+http_access deny CONNECT !https_port
+http_access deny CONNECT to_ip_literal
+http_access allow CONNECT full_dst
+http_access allow CONNECT ro_dst
+http_access deny CONNECT web_src to_private
+http_access allow CONNECT web_src
+http_access deny CONNECT
+
+# Requests inside decrypted tunnels (egress_readonly and -W): read only.
+# Plain-HTTP proxying is refused.
+http_access deny !decrypted
+http_access deny !read_methods
+http_access deny long_url
+http_access deny has_body
+http_access deny chunked
+http_access allow ro_dst
+http_access allow web_src
+http_access deny all
+
+# Look at the TLS hello, pass egress_allow through untouched, decrypt the
+# rest (everything that got this far is egress_readonly or -W)
+ssl_bump peek step1
+ssl_bump splice full_sni
+ssl_bump bump all
+
+# Decrypted requests keep only these headers, so they can't carry much
+request_header_max_size 16 KB
+request_header_access Host allow all
+request_header_access User-Agent allow all
+request_header_access Accept allow all
+request_header_access Accept-Encoding allow all
+request_header_access Accept-Language allow all
+request_header_access Accept-Charset allow all
+request_header_access Range allow all
+request_header_access If-Range allow all
+request_header_access If-None-Match allow all
+request_header_access If-Modified-Since allow all
+request_header_access Cache-Control allow all
+request_header_access Pragma allow all
+request_header_access Connection allow all
+request_header_access All deny decrypted
+
+# Log every request with its full URL, so you can see what went out
+access_log stdio:/dev/stdout
+cache_log /dev/stderr
+strip_query_terms off
+
+cache deny all
+cache_mem 8 MB
+via off
+forwarded_for delete
+EOF
+  } > "$squid_dir"/squid.conf
+}
+
+write_squid_quadlet() {
+  {
+    printf '[Unit]\n'
+    printf 'Description=Squid egress proxy for %s sandboxes\n' "$progname"
+    printf 'After=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf 'Requires=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf '\n'
+    printf '[Container]\n'
+    printf 'ContainerName=%s-squid\n' "$progname"
+    printf 'Image=localhost/%s-squid:latest\n' "$progname"
+    printf 'Network=%s-internal.network:ip=192.0.2.2\n' "$progname"
+    printf 'Network=%s-egress.network\n' "$progname"
+    printf 'Volume=%s:/etc/squid/squid.conf:ro\n' "$squid_dir/squid.conf"
+    printf 'Volume=%s:/etc/squid/ca:ro\n' "$squid_dir/ca"
+    printf 'ReadOnly=true\n'
+    printf 'NoNewPrivileges=true\n'
+    printf 'DropCapability=ALL\n'
+    printf 'AddCapability=SETUID SETGID CHOWN DAC_OVERRIDE\n'
+    printf 'Memory=192M\n'
+    printf 'SeccompProfile=/usr/share/containers/seccomp.json\n'
+    printf 'Tmpfs=/run\n'
+    printf 'Tmpfs=/var/log/squid\n'
+    printf 'Tmpfs=/var/spool/squid\n'
+    printf '\n'
+    printf '[Service]\n'
+    printf 'Restart=on-failure\n'
+    printf 'RestartSec=10\n'
+    printf 'TimeoutStartSec=900\n'
+    printf 'TimeoutStopSec=30\n'
+    printf 'LimitNOFILE=65535\n'
+    printf 'LimitNPROC=1000\n'
+    printf '\n'
+    printf '[Install]\n'
+    printf 'WantedBy=default.target\n'
+  } > "$HOME"/.config/containers/systemd/"$progname"-squid.container
+}
+
+# Set up (if needed) and start squid; $1=force rebuilds the image
+ensure_squid() {
+  local force=${1:-} sum running image=localhost/$progname-squid:latest
+  local quadlet=$HOME/.config/containers/systemd/$progname-squid.container
+  check_egress_config || exit 1
+  mkdir -p -- "$squid_dir"/build "$squid_dir"/ca "$HOME"/.config/containers/systemd || exit 1
+  chmod 700 -- "$squid_dir"/ca
+  write_squid_build
+  write_squid_conf
+  write_squid_quadlet
+
+  if [[ -n "$force" ]] || ! podman image exists "$image"; then
+    podman build --pull=always -t "$image" "$squid_dir"/build ||
+      { echo "Error: could not build the squid image" >&2; exit 1; }
+    rm -f -- "$squid_dir"/.applied
+  fi
+  # The CA squid signs decrypted sites with. Only the sandboxes trust it.
+  if [[ ! -s "$squid_dir"/ca/ca.pem || ! -s "$squid_dir"/ca/ca.key ]]; then
+    podman run --rm --network none -v "$squid_dir/ca:/ca" "$image" gen-ca ||
+      { echo "Error: could not create the proxy CA" >&2; exit 1; }
+    echo "Created the sandbox proxy CA in $squid_dir/ca" >&2
+  fi
+
+  sum=$(cat -- "$squid_dir"/build/* "$squid_dir"/squid.conf "$squid_dir"/ca/ca.pem "$quadlet" | sha256sum)
+  running=$(podman container inspect -f '{{.State.Running}}' "$progname"-squid 2>/dev/null)
+  if [[ "$sum" == "$(cat -- "$squid_dir"/.applied 2>/dev/null)" && "$running" == true ]]; then
+    return 0
+  fi
+  # Check the new configuration before replacing a working proxy
+  if ! podman run --rm --network none -v "$squid_dir/squid.conf:/etc/squid/squid.conf:ro" \
+         -v "$squid_dir/ca:/etc/squid/ca:ro" "$image" parse; then
+    echo "Error: squid rejected the generated $squid_dir/squid.conf (see above); squid was not restarted" >&2
+    exit 1
+  fi
+  [[ "$running" == true ]] && echo "Egress configuration changed; restarting squid" >&2
+  update_service_files
+  loginctl enable-linger "$USER"
+  systemctl --user enable "$progname"-squid.service 2>/dev/null
+  systemctl --user restart "$progname"-squid.service || exit 1
+  printf '%s\n' "$sum" > "$squid_dir"/.applied
+}
+
+# A free fixed address in 192.0.2.64/26 for a -W sandbox
+pick_web_ip() {
+  local used n ids
+  ids=$(podman ps -q)
+  # shellcheck disable=2086
+  [[ -n "$ids" ]] && used=" $(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $ids 2>/dev/null | tr '\n' ' ') "
+  for n in $(shuf -i 64-127 2>/dev/null || seq 64 127); do
+    [[ "${used:- }" != *" 192.0.2.$n "* ]] && { printf '192.0.2.%s\n' "$n"; return 0; }
+  done
+  return 1
 }
 
 update_network_defs() {
@@ -289,6 +433,18 @@ gateway_secret_field=api_key                          # default secret field for
 #   git=PREFIX,...      URL prefixes git should send through this route
 gateway_routes=()
 
+# Internet access from the sandbox, through squid. Domains: host.example
+# (that host) or .example (it and its subdomains). HTTPS only.
+#   egress_allow     full access, tunnelled (squid sees only the host name)
+#   egress_readonly  download only: decrypted by squid, GET and HEAD only,
+#                    no request bodies, URLs up to egress_max_url characters
+#                    and only common request headers. git clone over HTTPS
+#                    needs POST, so use egress_allow or a gateway route for it.
+# With -W, a sandbox gets the egress_readonly rules for every public site.
+egress_allow=()
+egress_readonly=()
+egress_max_url=2048
+
 # Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
 # Never credentials: names that look like secrets or proxies are refused.
 sandbox_env=()
@@ -296,12 +452,16 @@ sandbox_env=()
 ## Credential gateway
 gateway_ip=192.0.2.3
 gateway_port=8080
+
+# Yours (~/.config): edited by you, never overwritten
 agents_dir=$HOME/.config/$progname/agents        # agent configs, with @GATEWAY@
 approle_dir=$HOME/.config/$progname/approle      # openbao/vault login: role_id, secret_id
+# Generated (~/.local/state): rebuilt from the above on every launch
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/$progname
 vm_config_dir=$state_dir/vm-config               # mounted at /opt/sandbox-config
 claude_managed_dir=$state_dir/claude-managed     # mounted at /etc/claude-code
 gateway_dir=$state_dir/gateway                   # gateway image and config
+squid_dir=$state_dir/squid                       # squid image, config and CA
 
 # Split gateway_routes into RT_* arrays, one index per route
 parse_routes() {
@@ -615,18 +775,15 @@ copy_route_cas() {
 # that bypasses the gateway's allowlist (and lets the agent bring its own
 # credentials to that service)
 warn_squid_bypass() {
-  local conf=$HOME/.config/$progname/squid.conf d i host
-  [[ -r "$conf" ]] || return 0
-  # shellcheck disable=2020
-  while read -r d; do
+  local d i host
+  for d in "${egress_allow[@]}" "${egress_readonly[@]}"; do
     for i in "${!RT_NAME[@]}"; do
       host=${RT_UP[i]#*://}; host=${host%%/*}; host=${host%%:*}
       if [[ "$d" == "$host" || ( "$d" == .* && ( "$host" == *"$d" || ".$host" == "$d" ) ) ]]; then
-        echo "Warning: squid.conf allows $d, so the sandbox can reach route '${RT_NAME[i]}' ($host) directly, bypassing the gateway" >&2
+        echo "Warning: egress allows $d, so the sandbox can reach route '${RT_NAME[i]}' ($host) directly, bypassing the gateway" >&2
       fi
     done
-  done < <(sed -nE 's/^[[:space:]]*acl[[:space:]]+[^[:space:]]+[[:space:]]+dstdomain[[:space:]]+(-n[[:space:]]+)?//p' "$conf" |
-           tr ' \t' '\n\n' | grep -v '^$')
+  done
 }
 
 # Refuse config that would put a credential into the sandbox. $@: files or dirs
@@ -993,6 +1150,14 @@ that reaches the user's own computer, and it persists between sessions.
 - After saving, tell the user exactly which paths under `/output` you wrote.
 - Pushing to remotes is not possible from the sandbox; it is expected to
   fail and is not something to fix. Saving to `/output` is how work leaves.
+
+## Sandbox: internet access
+
+Internet access goes through a filtering proxy. Most sites are blocked, and
+some are download-only (GET and HEAD, no uploads, short URLs). A 403 from
+the proxy or a TLS/connection error to a site means it is not allowed:
+tell the user which site and why you need it, and do not try to work
+around the proxy.
 SANDBOX_INSTR_EOF
   fi
   cp -- "$vm_config_dir"/AGENTS.md "$claude_managed_dir"/CLAUDE.md || exit 1
@@ -1000,6 +1165,9 @@ SANDBOX_INSTR_EOF
   # Agent configuration: your files in ~/.config/$progname/agents
   write_default_agent_templates
   install_agent_configs
+
+  # The proxy's CA (certificate only), for sites squid decrypts
+  cp -- "$squid_dir"/ca/ca.pem "$vm_config_dir"/squid-ca.pem || exit 1
 
   cat > "$vm_config_dir"/init.sh <<'EOF'
 #!/usr/bin/env bash
@@ -1009,6 +1177,17 @@ if [[ -d /opt/sandbox-skel ]]; then
     echo "sandbox: some files from the home template could not be copied:" >&2
     printf '%s\n' "$err" | head -5 | sed 's/^/  /' >&2
   fi
+fi
+
+# Trust the egress proxy's CA (it signs the sites squid decrypts): the
+# image's CA bundle plus it, for tools that take a bundle (SSL_CERT_FILE...)
+if [[ -r /opt/sandbox-config/squid-ca.pem ]]; then
+  for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+    if [[ -r "$b" ]]; then
+      cat -- "$b" /opt/sandbox-config/squid-ca.pem > /tmp/sandbox-ca-bundle.pem
+      break
+    fi
+  done
 fi
 
 pi_dir=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
@@ -1135,6 +1314,18 @@ gateway_routes=(
   #  allow=POST:/v1/messages,POST:/v1/messages/count_tokens,GET:/v1/models,GET:/v1/models/*"
 )
 
+# Internet access (HTTPS only). host.example or .example (with subdomains)
+#   egress_allow:    full access, not inspected
+#   egress_readonly: downloads only (GET/HEAD, decrypted and filtered)
+# -W gives one sandbox read-only access to every public site.
+egress_allow=(
+  # .github.com .githubusercontent.com
+)
+egress_readonly=(
+  # registry.npmjs.org pypi.org files.pythonhosted.org
+  # index.crates.io static.crates.io static.rust-lang.org proxy.golang.org
+)
+
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
 EOF
@@ -1167,10 +1358,11 @@ usage() {
   echo "  -O DIR  : Directory to save output (default: $output_dir/WS_KEY)"
   echo "  -C      : (re-)install ~/.config/$progname/Containerfile from template"
   echo "  -N      : (re-)install network definition files from template"
-  echo "  -Q      : (re-)install quadlet/service file from template"
-  echo "  -S      : (re-)install squid config file from template"
+  echo "  -Q      : rebuild and restart squid (egress changes apply on their own)"
   echo "  -R      : discard agent's saved changes to workspace"
   echo "  -G      : rebuild and restart the credential gateway (config changes apply on their own)"
+  echo "  -W      : read-only web: GET/HEAD to any public HTTPS site (decrypted and"
+  echo "            filtered; small amounts of data can still leave in URLs)"
   echo "  -b      : (re-)build the container"
   echo "  -c      : run with claude"
   echo "  -o      : run with opencode"
@@ -1189,12 +1381,14 @@ build_only=false
 force_update=false
 reset_overlay=false
 gateway_update=false
+squid_update=false
+web_readonly=false
 podman_args=()
 name_given=false
 output_dir=~/.local/share/"$progname"/output
 output_dir_set=false
 # shellcheck disable=2034
-while getopts ":hn:H:O:CNQSRGbcopsrtT" opt; do
+while getopts ":hn:H:O:CNQRGWbcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ; name_given=true ;;
     H) sandbox_home=$OPTARG ;;
@@ -1219,24 +1413,10 @@ while getopts ":hn:H:O:CNQSRGbcopsrtT" opt; do
        update_service_files
        systemctl --user restart "$progname"-{egress,internal}-network.service
        exit ;;
-    Q) echo "Updating squid container definition file from template"
-       if [[ -e "$HOME"/.config/containers/systemd/"$progname"-squid.container ]]; then
-         cp -p "$HOME"/.config/containers/systemd/"$progname"-squid.container \
-           "$HOME"/.config/containers/systemd/"$progname"-squid.container."$(date +"%Y%m%d-%H%M%S")"
-       fi
-       force_update=true
-       update_quadlet
-       systemctl --user restart "$progname"-squid.service
-       exit ;;
-    S) echo "Updating Squid config from template"
-       if [[ -e "$HOME"/.config/$progname/squid.conf ]]; then
-         cp -p "$HOME"/.config/$progname/squid.conf "$HOME"/.config/$progname/squid.conf."$(date +"%Y%m%d-%H%M%S")"
-       fi
-       force_update=true
-       update_squid_conf
-       exit ;;
+    Q) squid_update=true ;;
     R) reset_overlay=true ;;
     G) gateway_update=true ;;
+    W) web_readonly=true ;;
     b) build_only=true ;;
     c) agent=claude ;;
     o) agent=opencode ;;
@@ -1264,6 +1444,14 @@ fi
 # Build the container and exit with -b
 if $build_only; then
   build_container
+  exit
+fi
+
+# Rebuild and restart squid with -Q
+if $squid_update; then
+  update_network_defs
+  ensure_squid force
+  echo "Squid rebuilt and running" >&2
   exit
 fi
 
@@ -1388,31 +1576,10 @@ if ! podman network exists "$progname"-egress; then
   podman network create "$progname"-egress | grep -v "$progname"-egress
 fi
 
-# Setup squid container if necessary
-if [[ "$(podman container inspect -f '{{.State.Running}}' "$progname"-squid 2>/dev/null)" != true ]]; then
-  [[ ! -d "$HOME"/.config/"$progname" ]] && mkdir -p "$HOME"/.config/"$progname"
-
-  # Create squid.conf file
-  update_squid_conf
-
-  # Create systemd service for squid
-  [[ ! -d ~/.config/containers/systemd ]] && mkdir -p ~/.config/containers/systemd
-
-  # Create network definition files
-  update_network_defs
-
-  # Create quadlet service definition for squid container
-  update_quadlet
-
-  # Create systemd unit files for the podman objects
-  update_service_files
-
-  # Allow the process to start and run when user it not logged in
-  loginctl enable-linger "$USER"
-
-  # Start squid
-  systemctl --user enable --now "$progname"-squid.service
-fi
+# Egress proxy: (re)generated from egress_* in the config, restarted on change
+mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
+update_network_defs
+ensure_squid
 
 # Start the credential gateway if necessary, and write the agents'
 # (secret-free) configuration that points at it
@@ -1534,6 +1701,13 @@ done
 git_env_args
 sandbox_env_args
 
+# -W: a fixed address in squid's read-only web range
+if $web_readonly; then
+  web_ip=$(pick_web_ip) || { echo "Error: no free address for a -W sandbox (64 at most)" >&2; exit 1; }
+  podman_args+=(--ip "$web_ip")
+  echo "Read-only web: GET/HEAD to public HTTPS sites; requests are logged (journalctl --user -u $progname-squid)" >&2
+fi
+
 # Lock overlay_dir
 exec {overlay_lock}>"$overlay_lock_file"
 if ! flock -n "$overlay_lock"; then
@@ -1578,6 +1752,14 @@ podman run -it --rm \
   -e NO_PROXY=localhost,127.0.0.1,$gateway_ip \
   -e OPENCODE_CONFIG=/opt/sandbox-config/opencode.json \
   -e NODE_USE_ENV_PROXY=1 \
+  -e SANDBOX_WEB="$($web_readonly && echo readonly || echo off)" \
+  -e NODE_EXTRA_CA_CERTS=/opt/sandbox-config/squid-ca.pem \
+  -e SSL_CERT_FILE=/tmp/sandbox-ca-bundle.pem \
+  -e CURL_CA_BUNDLE=/tmp/sandbox-ca-bundle.pem \
+  -e REQUESTS_CA_BUNDLE=/tmp/sandbox-ca-bundle.pem \
+  -e PIP_CERT=/tmp/sandbox-ca-bundle.pem \
+  -e GIT_SSL_CAINFO=/tmp/sandbox-ca-bundle.pem \
+  -e CARGO_HTTP_CAINFO=/tmp/sandbox-ca-bundle.pem \
   "${git_env[@]}" \
   "${env_args[@]}" \
   "${podman_args[@]}" \
