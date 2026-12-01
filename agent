@@ -296,8 +296,12 @@ sandbox_env=()
 ## Credential gateway
 gateway_ip=192.0.2.3
 gateway_port=8080
-gateway_dir=$HOME/.config/$progname/gateway
-agents_dir=$HOME/.config/$progname/agents
+agents_dir=$HOME/.config/$progname/agents        # agent configs, with @GATEWAY@
+approle_dir=$HOME/.config/$progname/approle      # openbao/vault login: role_id, secret_id
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/$progname
+vm_config_dir=$state_dir/vm-config               # mounted at /opt/sandbox-config
+claude_managed_dir=$state_dir/claude-managed     # mounted at /etc/claude-code
+gateway_dir=$state_dir/gateway                   # gateway image and config
 
 # Split gateway_routes into RT_* arrays, one index per route
 parse_routes() {
@@ -427,8 +431,8 @@ check_secrets_backend() {
         ok=1
       fi
       for f in role_id secret_id; do
-        if [[ ! -s "$gateway_dir/etc/approle/$f" ]]; then
-          echo "Error: missing $gateway_dir/etc/approle/$f (see GATEWAY.md: Secrets)" >&2
+        if [[ ! -s "$approle_dir/$f" ]]; then
+          echo "Error: missing $approle_dir/$f (see GATEWAY.md: Secrets)" >&2
           ok=1
         fi
       done
@@ -695,10 +699,10 @@ EOF
 install_agent_configs() {
   local base=http://$gateway_ip:$gateway_port src dst
   local -a pairs=(
-    "claude-managed-settings.json:$HOME/.config/$progname/claude-managed/managed-settings.json"
-    "claude-managed-mcp.json:$HOME/.config/$progname/claude-managed/managed-mcp.json"
-    "opencode.json:$HOME/.config/$progname/vm-config/opencode.json"
-    "pi-models.json:$HOME/.config/$progname/vm-config/pi-models.json"
+    "claude-managed-settings.json:$claude_managed_dir/managed-settings.json"
+    "claude-managed-mcp.json:$claude_managed_dir/managed-mcp.json"
+    "opencode.json:$vm_config_dir/opencode.json"
+    "pi-models.json:$vm_config_dir/pi-models.json"
   )
   scan_for_secrets "$agents_dir" "$HOME"/.config/"$progname"/instructions.md || exit 1
   for src in "${pairs[@]}"; do
@@ -740,8 +744,10 @@ sandbox_env_args() {
 }
 
 update_gateway_files() {
-  mkdir -p -- "$gateway_dir"/build "$gateway_dir"/etc/approle || exit 1
-  chmod 700 -- "$gateway_dir"/etc/approle
+  mkdir -p -- "$gateway_dir"/build "$gateway_dir"/etc || exit 1
+  if [[ "$gateway_secrets_backend" != file ]]; then
+    mkdir -p -- "$approle_dir" && chmod 700 -- "$approle_dir" || exit 1
+  fi
 
   # --- Image: Caddy, jq (file backend) and, for openbao/vault, the agent
   # binary copied from that project's own image, wherever it keeps it ---
@@ -844,8 +850,8 @@ EOF
       method "approle" {
         mount_path = "auth/approle"
         config = {
-          role_id_file_path                   = "/etc/gateway/approle/role_id"
-          secret_id_file_path                 = "/etc/gateway/approle/secret_id"
+          role_id_file_path                   = "/etc/gateway-approle/role_id"
+          secret_id_file_path                 = "/etc/gateway-approle/secret_id"
           remove_secret_id_file_after_reading = false
         }
       }
@@ -904,11 +910,12 @@ update_gateway_quadlet() {
     printf 'Image=localhost/%s-gateway:latest\n' "$progname"
     printf 'Network=%s-internal.network:ip=%s\n' "$progname" "$gateway_ip"
     printf 'Network=%s-egress.network\n' "$progname"
-    printf 'Volume=%%h/.config/%s/gateway/etc:/etc/gateway:ro\n' "$progname"
+    printf 'Volume=%s:/etc/gateway:ro\n' "$gateway_dir/etc"
     printf 'Environment=SECRETS_BACKEND=%s\n' "$gateway_secrets_backend"
     if [[ "$gateway_secrets_backend" == file ]]; then
       printf 'Volume=%s:/etc/gateway-secrets.json:ro\n' "$(realpath -- "$gateway_secrets_file")"
     else
+      printf 'Volume=%s:/etc/gateway-approle:ro\n' "$(realpath -- "$approle_dir")"
       printf 'Environment=BAO_ADDR=%s\n' "$gateway_secrets_addr"
       printf 'Environment=VAULT_ADDR=%s\n' "$gateway_secrets_addr"
       if [[ -n "$gateway_secrets_cacert" ]]; then
@@ -955,7 +962,7 @@ wait_for_gateway() {
 
 update_vm_config() {
   local base=http://$gateway_ip:$gateway_port
-  mkdir -p -- "$HOME"/.config/"$progname"/claude-managed "$HOME"/.config/"$progname"/vm-config || exit 1
+  mkdir -p -- "$claude_managed_dir" "$vm_config_dir" || exit 1
 
   # Instructions for every agent (read-only inside the sandbox). Override with
   # ~/.config/$progname/instructions.md.
@@ -963,9 +970,9 @@ update_vm_config() {
   #   opencode:    "instructions" in the managed opencode.json
   #   pi:          a marked block added to ~/.pi/agent/AGENTS.md by init.sh
   if [[ -r "$HOME"/.config/"$progname"/instructions.md ]]; then
-    cp -- "$HOME"/.config/"$progname"/instructions.md "$HOME"/.config/"$progname"/vm-config/AGENTS.md || exit 1
+    cp -- "$HOME"/.config/"$progname"/instructions.md "$vm_config_dir"/AGENTS.md || exit 1
   else
-    cat > "$HOME"/.config/"$progname"/vm-config/AGENTS.md <<'SANDBOX_INSTR_EOF'
+    cat > "$vm_config_dir"/AGENTS.md <<'SANDBOX_INSTR_EOF'
 ## Sandbox: saving files for the user
 
 You are running in an isolated sandbox. The user cannot see `/workspace` or
@@ -988,13 +995,13 @@ that reaches the user's own computer, and it persists between sessions.
   fail and is not something to fix. Saving to `/output` is how work leaves.
 SANDBOX_INSTR_EOF
   fi
-  cp -- "$HOME"/.config/"$progname"/vm-config/AGENTS.md "$HOME"/.config/"$progname"/claude-managed/CLAUDE.md || exit 1
+  cp -- "$vm_config_dir"/AGENTS.md "$claude_managed_dir"/CLAUDE.md || exit 1
 
   # Agent configuration: your files in ~/.config/$progname/agents
   write_default_agent_templates
   install_agent_configs
 
-  cat > "$HOME"/.config/"$progname"/vm-config/init.sh <<'EOF'
+  cat > "$vm_config_dir"/init.sh <<'EOF'
 #!/usr/bin/env bash
 
 if [[ -d /opt/sandbox-skel ]]; then
@@ -1067,7 +1074,9 @@ ensure_gateway() {
   update_gateway_files
   update_gateway_quadlet
   sum=$( { find "$gateway_dir"/etc "$gateway_dir"/build -type f ! -name .agent-image -print0 |
-             sort -z | xargs -0 cat; cat -- "$quadlet"; } | sha256sum)
+             sort -z | xargs -0 cat; cat -- "$quadlet"
+           [[ "$gateway_secrets_backend" != file ]] && cat -- "$approle_dir"/role_id "$approle_dir"/secret_id
+         } | sha256sum)
   [[ "$sum" != "$(cat -- "$gateway_dir"/.applied 2>/dev/null)" ]] && changed=1
   # File backend: restart when secrets.json changed since the gateway last
   # loaded it (an editor that saves by replacing the file isn't visible
@@ -1554,8 +1563,8 @@ podman run -it --rm \
   --tmpfs /var/tmp:rw,noexec,nosuid,size=100m \
   -v "$workspace:/workspace:O,upperdir=$overlay_dir/upper,workdir=$overlay_dir/work" \
   -v "$sandbox_home:/home/node" \
-  -v "$HOME/.config/$progname/claude-managed:/etc/claude-code:ro" \
-  -v "$HOME/.config/$progname/vm-config:/opt/sandbox-config:ro" \
+  -v "$claude_managed_dir:/etc/claude-code:ro" \
+  -v "$vm_config_dir:/opt/sandbox-config:ro" \
   -v "$output_dir:/output" \
   -v "$skel_dir:/opt/sandbox-skel:ro" \
   -w /workspace \
