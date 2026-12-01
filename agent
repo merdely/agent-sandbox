@@ -53,7 +53,6 @@ update_quadlet() {
       printf 'WantedBy=default.target\n'
     } > "$HOME"/.config/containers/systemd/"$progname"-squid.container
   fi
-  echo "Squid systemd service updated with resource limits and hardening."
   update_service_files
 }
 
@@ -74,8 +73,14 @@ update_squid_conf() {
     # acl agent_https_allowed dstdomain -n SITE
     # acl agent_https_allowed dstdomain -n .DOMAIN
 
-    # acl agent_https_allowed dstdomain -n .opencode.ai
+    # Empty acl to start
+    acl agent_https_allowed
+
+    # Model and service APIs are reached through the credential gateway
+    # (gateway_routes), never from here: listing their hosts would let the
+    # sandbox bypass it.
     # acl agent_https_allowed dstdomain -n models.dev
+    # acl agent_https_allowed dstdomain -n .opencode.ai
     # acl agent_https_allowed dstdomain -n pi.dev
     
     # acl agent_https_allowed dstdomain -n raw.githubusercontent.com
@@ -269,7 +274,8 @@ gateway_openbao_image=quay.io/openbao/openbao:latest
 gateway_vault_image=docker.io/hashicorp/vault:latest
 gateway_secret_field=api_key                          # default secret field for routes without field=
 
-# Gateway routes, one per entry (see GATEWAY.md). At least one is required.
+# Gateway routes, one per entry (see GATEWAY.md). With none, the gateway
+# isn't run and the agents have no API access.
 #   name=NAME           path prefix in the sandbox: http://192.0.2.3:8080/NAME/...
 #   upstream=URL        http(s)://host[:port][/path prefix]
 #   secret=PATH         OpenBao KV v2 path (secret/data/...) holding the credential
@@ -345,10 +351,6 @@ check_gateway_config() {
   local ok=true i j m p entry f
   if [[ ! "$gateway_secret_field" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
     echo "Error: gateway_secret_field is not a valid field name: '$gateway_secret_field'" >&2
-    ok=false
-  fi
-  if (( ${#gateway_routes[@]} == 0 )); then
-    echo "Error: no gateway routes configured; add gateway_routes to ~/.config/$progname/config (see GATEWAY.md)" >&2
     ok=false
   fi
   parse_routes || ok=false
@@ -497,7 +499,7 @@ route_auth() {
   if [[ "$gateway_secrets_backend" == file ]]; then
     # Placeholders filled in by render.jq inside the gateway
     case $a in
-      '') auth_header= auth_value= ;;
+      '') auth_header="" auth_value="" ;;
       bearer) auth_header=Authorization auth_value="Bearer <<S|$p|$f>>" ;;
       header:*)
         rest=${a#header:}; auth_header=${rest%%:*}; scheme=
@@ -510,7 +512,7 @@ route_auth() {
   fi
   token="{{ .Data.data.${RT_FIELD[i]} | trimSpace }}"
   case $a in
-    '') auth_header= auth_value=; return ;;
+    '') auth_header="" auth_value=""; return ;;
     bearer) auth_header=Authorization auth_value="Bearer $token" ;;
     header:*)
       rest=${a#header:}; auth_header=${rest%%:*}; scheme=
@@ -571,6 +573,7 @@ write_caddyfile_template() {
     printf '\tbind %s\n\tlog\n\n' "$gateway_ip"
     printf '\t# Refuse ".." path segments, raw or %%2e-encoded, so no request can\n'
     printf '\t# step outside the paths a route allows\n'
+    # shellcheck disable=2016
     printf '\t@traversal expression `{http.request.uri}.matches("(?i)(^|/)(\\\\.|%%2e){2}(/|%%2f|\\\\?|#|$)")`\n'
     printf '\thandle @traversal {\n\t\trespond "path not allowed by %s gateway" 400\n\t}\n' "$progname"
     for i in "${!RT_NAME[@]}"; do
@@ -610,6 +613,7 @@ copy_route_cas() {
 warn_squid_bypass() {
   local conf=$HOME/.config/$progname/squid.conf d i host
   [[ -r "$conf" ]] || return 0
+  # shellcheck disable=2020
   while read -r d; do
     for i in "${!RT_NAME[@]}"; do
       host=${RT_UP[i]#*://}; host=${host%%/*}; host=${host%%:*}
@@ -632,15 +636,9 @@ scan_for_secrets() {
   fi
 }
 
-has_route() {
-  local n
-  for n in "${RT_NAME[@]}"; do [[ "$n" == "$1" ]] && return 0; done
-  return 1
-}
-
 # Agent configuration lives in ~/.config/$progname/agents and is yours to
 # edit; @GATEWAY@ becomes the gateway's URL. Starter files are written once,
-# when missing, and never overwritten. The Anthropic provider entries assume
+# when missing, and never overwritten. The Anthropic provider entries expect
 # a route named "anthropic"; add your other providers (llama-server, ...)
 # yourself.
 write_default_agent_templates() {
@@ -666,16 +664,15 @@ EOF
   if [[ ! -e "$f" ]]; then
     {
       printf '{\n'
+      # shellcheck disable=2016
       printf '  "$schema": "https://opencode.ai/config.json",\n'
       printf '  "share": "disabled",\n'
       printf '  "instructions": ["/opt/sandbox-config/AGENTS.md"],\n'
-      printf '  "provider": {'
-      if has_route anthropic; then
-        printf '\n    "anthropic": {\n'
-        printf '      "options": { "baseURL": "@GATEWAY@/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n'
-        printf '    }\n  '
-      fi
-      printf '}\n}\n'
+      printf '  "provider": {\n'
+      printf '    "anthropic": {\n'
+      printf '      "options": { "baseURL": "@GATEWAY@/anthropic/v1", "apiKey": "agent-sandbox-placeholder" }\n'
+      printf '    }\n'
+      printf '  }\n}\n'
     } > "$f"
     echo "Created $f (keep the share and instructions lines)" >&2
   fi
@@ -683,14 +680,12 @@ EOF
   f=$agents_dir/pi-models.json
   if [[ ! -e "$f" ]]; then
     {
-      printf '{\n  "providers": {'
-      if has_route anthropic; then
-        printf '\n    "anthropic": {\n'
-        printf '      "baseUrl": "@GATEWAY@/anthropic",\n'
-        printf '      "apiKey": "agent-sandbox-placeholder"\n'
-        printf '    }\n  '
-      fi
-      printf '}\n}\n'
+      printf '{\n  "providers": {\n'
+      printf '    "anthropic": {\n'
+      printf '      "baseUrl": "@GATEWAY@/anthropic",\n'
+      printf '      "apiKey": "agent-sandbox-placeholder"\n'
+      printf '    }\n'
+      printf '  }\n}\n'
     } > "$f"
     echo "Created $f (pi's models.json)" >&2
   fi
@@ -757,8 +752,10 @@ update_gateway_files() {
     if [[ -n "$agent_image" ]]; then
       printf 'FROM %s AS secrets\n' "$agent_image"
       printf 'USER root\n'
+      # shellcheck disable=2016
       printf 'RUN cp "$(command -v %s)" /secrets-agent\n' "$agent_bin"
     fi
+    # shellcheck disable=2016
     printf 'FROM ${CADDY_IMAGE}\n'
     printf 'RUN apk add --no-cache jq\n'
     [[ -n "$agent_image" ]] && printf 'COPY --from=secrets /secrets-agent /usr/local/bin/secrets-agent\n'
@@ -1042,8 +1039,23 @@ EOF
 
 # Set up (if needed) and start the gateway; $1=force regenerates everything
 ensure_gateway() {
-  local force=${1:-} changed= want have sum running
+  local force=${1:-} changed="" want have sum running
   local seen=$gateway_dir/.secrets-file-seen quadlet=$HOME/.config/containers/systemd/$progname-gateway.container
+  if (( ${#gateway_routes[@]} == 0 )); then
+    if [[ -n "$force" ]]; then
+      echo "Error: no gateway routes configured; add gateway_routes to ~/.config/$progname/config (see GATEWAY.md)" >&2
+      exit 1
+    fi
+    # Don't leave a gateway serving routes that were removed
+    if systemctl --user is-active --quiet "$progname"-gateway.service 2>/dev/null; then
+      systemctl --user stop "$progname"-gateway.service
+    fi
+    systemctl --user disable "$progname"-gateway.service &>/dev/null
+    rm -f -- "$gateway_dir"/.applied
+    echo "Note: no gateway routes configured, so the agents have no API access." >&2
+    echo "      Add gateway_routes to ~/.config/$progname/config (see GATEWAY.md)." >&2
+    return 0
+  fi
   check_gateway_config || exit 1
   warn_squid_bypass
   mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
@@ -1087,6 +1099,39 @@ ensure_gateway() {
   [[ "$gateway_secrets_backend" == file ]] && touch -- "$seen"
   return 0
 }
+
+# Write a commented starter config on first use
+write_default_config() {
+  local f=$HOME/.config/$progname/config
+  [[ -e "$f" ]] && return 0
+  mkdir -p -- "${f%/*}" || exit 1
+  cat > "$f" <<'EOF'
+# agent-sandbox configuration (bash). Everything here is optional; the
+# commented values are the defaults. See GATEWAY.md for the gateway.
+
+# default_agent=claude                 # claude | opencode | pi | bash
+# use_tmux=true
+
+# Where the gateway gets the credentials it adds (they never enter the sandbox)
+# gateway_secrets_backend=openbao      # openbao | vault | file
+# gateway_secrets_addr=https://vault.example.com
+# gateway_secrets_cacert=
+# gateway_secrets_file=$HOME/.config/agent-sandbox/secrets.json
+
+# Gateway routes. With none, the gateway isn't run and the agents have no
+# API access. The starter agent configs in agents/ expect "anthropic".
+gateway_routes=(
+  # "name=anthropic upstream=https://api.anthropic.com
+  #  secret=secret/data/agent-sandbox/anthropic auth=header:X-Api-Key
+  #  allow=POST:/v1/messages,POST:/v1/messages/count_tokens,GET:/v1/models,GET:/v1/models/*"
+)
+
+# Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
+sandbox_env=()
+EOF
+  echo "Created $f (starter config; add gateway_routes to give the agents API access)" >&2
+}
+write_default_config
 
 # shellcheck disable=1090
 [[ -r "$HOME"/.config/"$progname"/config ]] && source "$HOME"/.config/"$progname"/config
@@ -1419,6 +1464,7 @@ install_dotfile() {
     return 0
   fi
   tmp=$(mktemp -- "$sandbox_home/.$1.XXXXXX") || return 1
+  # shellcheck disable=2015
   cat > "$tmp" && mv -fT -- "$tmp" "$dest" || { rm -f -- "$tmp"; return 1; }
 }
 
