@@ -449,6 +449,22 @@ egress_max_url=2048
 # Never credentials: names that look like secrets or proxies are refused.
 sandbox_env=()
 
+# Container security options, applied to the host-side VMM process (crun
+# forks it, applies these, then krun boots the microVM from inside it; the
+# krun guest itself applies no seccomp or AppArmor). Only applied when this
+# podman supports them (probed with `podman info` at every start):
+#   sandbox_apparmor_profile  name of a loaded AppArmor profile; "" (default)
+#       = none. Rootless podman refuses AppArmor profiles, so this only
+#       takes effect when agent runs rootful.
+#   sandbox_seccomp_profile   ""      = podman's own default behavior
+#       "default" (default) = the host's default profile (usually
+#                             /usr/share/containers/seccomp.json), if podman
+#                             has one
+#       a path      = that profile file ("default" is NOT a valid path)
+#       "unconfined" = disable seccomp
+sandbox_apparmor_profile=
+sandbox_seccomp_profile=default
+
 ## Credential gateway
 gateway_ip=192.0.2.3
 gateway_port=8080
@@ -1367,6 +1383,10 @@ egress_readonly=(
 
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
+
+# Container security options (confine the host-side VMM process):
+# sandbox_apparmor_profile=          # a loaded profile name; needs rootful podman
+# sandbox_seccomp_profile=default    # default | path | unconfined | ""
 EOF
   echo "Created $f (starter config; add gateway_routes to give the agents API access)" >&2
 }
@@ -1751,6 +1771,44 @@ if $web_readonly; then
   echo "Read-only web: GET/HEAD to public HTTPS sites; requests are logged (journalctl --user -u $progname-squid)" >&2
 fi
 
+# Container security options. They apply to the host-side VMM process: crun
+# forks it, applies seccomp, then krun boots the microVM from inside it. The
+# krun guest applies no seccomp or AppArmor itself (libkrunfw has no
+# support), so these confine the host half of the VM boundary.
+#   seccomp:  the value must be a real profile file; podman passes it
+#             through, so "default" is not one of them. "default" here
+#             resolves to the host's default profile.
+#   apparmor: rootless podman refuses AppArmor profiles, and the name must
+#             be a loaded profile.
+security_opts=()
+security_info=$(podman info --format '{{.Host.Security.AppArmorEnabled}}
+{{.Host.Security.SECCOMPEnabled}}
+{{.Host.Security.SECCOMPProfilePath}}' 2>/dev/null | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+info_apparmor=$(printf '%s\n' "$security_info" | sed -n 1p)
+info_seccomp=$(printf '%s\n' "$security_info" | sed -n 2p)
+info_seccomp_profile=$(printf '%s\n' "$security_info" | sed -n 3p)
+case "$sandbox_seccomp_profile" in
+  default)
+    if [[ "$info_seccomp" == true && -n "$info_seccomp_profile" && -r "$info_seccomp_profile" ]]; then
+      security_opts+=(--security-opt "seccomp=$info_seccomp_profile")
+    fi ;;
+  unconfined) security_opts+=(--security-opt seccomp=unconfined) ;;
+  "") ;;
+  *)
+    if [[ -r "$sandbox_seccomp_profile" ]]; then
+      security_opts+=(--security-opt "seccomp=$sandbox_seccomp_profile")
+    else
+      echo "Warning: seccomp profile '$sandbox_seccomp_profile' not readable; not applying it" >&2
+    fi ;;
+esac
+if [[ -n "$sandbox_apparmor_profile" ]]; then
+  if [[ "$info_apparmor" == true ]]; then
+    security_opts+=(--security-opt "apparmor=$sandbox_apparmor_profile")
+  else
+    echo "Warning: AppArmor is not available for this podman (rootless?); not using profile '$sandbox_apparmor_profile'" >&2
+  fi
+fi
+
 # Lock overlay_dir
 exec {overlay_lock}>"$overlay_lock_file"
 if ! flock -n "$overlay_lock"; then
@@ -1758,9 +1816,6 @@ if ! flock -n "$overlay_lock"; then
   exit 1
 fi
 
-# These aren't working for now
-  # --security-opt apparmor=default \
-  # --security-opt seccomp=default \
 podman run -it --rm \
   --name "$sandbox_name" \
   --hostname "$sandbox_name" \
@@ -1807,5 +1862,6 @@ podman run -it --rm \
   "${git_env[@]}" \
   "${env_args[@]}" \
   "${podman_args[@]}" \
+  "${security_opts[@]}" \
   "$progname" "${cmd[@]}" {overlay_lock}>&-
 

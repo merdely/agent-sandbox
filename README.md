@@ -1,27 +1,273 @@
 # Agent Sandbox
 
-Agent Sandbox is a way to run AI Agents inside a MicroVM.
+Agent Sandbox runs AI coding agents — **Claude Code**, **opencode** and
+**pi** — and a plain bash shell inside isolated **krun microVMs**. Each
+session gets a filtered network, a credential gateway that keeps API keys
+out of the sandbox, and a dedicated `/output` directory that is the only
+way files reach your own computer.
 
-## Features:
+Everything is driven by a single script, `agent`, and a handful of
+podman-managed user services (a squid egress proxy, an optional Caddy
+credential gateway).
 
-* Uses podman and krun
-* Uses squid in a container to control what the container can access
-* Supports opencode with Anthropic and Claude Code right now
-  * Uses [meridian](https://github.com/rynfar/meridian) and 
-  [opencode-with-claude](https://github.com/ianjwhite99/opencode-with-claude)
-* Configurable sandbox home directory (~/.local/share/agent-sandbox/homes/$sandbox_name), -H overrides the default
-* Configurable proxy (~/.config/agent-sandbox/squid.conf)
+## How it works
 
-## Usage:
+```
+                 +--------------------------------------------------+
+   your machine  |  host user space                                 |
+  +-------------+|  agent-sandbox-squid   egress proxy  192.0.2.2   |
+  |              |  agent-sandbox-gateway credential gw 192.0.2.3   |
+  |              +-------------------|------------------------------+
+  |                                  | internal net 192.0.2.0/24
+  v                                  v
++--------------------------------------------------+
+| sandbox microVM (krun, read-only, --dns none)    |
+|  /workspace  your repo (persistent overlay)     |
+|  /output     the only writable place that       |
+|              reaches your computer              |
+|  /home/node  sandbox home (per sandbox name)    |
+|  agent runs inside tmux, no DNS,                |
+|  all traffic via the squid proxy                |
++--------------------------------------------------+
+```
 
-* `agent -s` : open a shell in the sandbox. opencode and claude can be run from there
-* `agent -o` : run opencode in the sandbox
-* `agent -c` : run claude code in the sandbox
-* `agent -n foo -c`: run claude code in a sandbox named foo
-* `agent -H $HOME/foo -n foo`: run claude code in sandbox named foo with its home directory as ~/foo
+- **Isolation.** `podman run --runtime krun` puts the sandbox in its own
+  microVM: read-only root filesystem, all capabilities dropped,
+  `no-new-privileges`, a pids limit and CPU/memory limits
+  (`CPU_SHARES`, `CPUS`, `MEMORY`, `SWAP` environment variables set
+  defaults). Optionally, a seccomp profile (default: the host's, if
+  podman has one) and an AppArmor profile are applied to the
+  *host-side VMM process* — crun forks it and krun boots the microVM
+  from inside it. The krun guest itself applies no seccomp or AppArmor,
+  so these confine the host half of the VM boundary. Probed with
+  `podman info` at every start; only applied when supported.
+- **No direct egress.** The sandbox has no DNS and no direct network.
+  `http_proxy`/`https_proxy` point at a squid instance running as a
+  quadlet user service. HTTPS to `egress_allow` domains is tunnelled
+  straight through; HTTPS to `egress_readonly` domains is *decrypted by
+  squid* (with a CA only the sandboxes trust) and restricted to GET/HEAD
+  requests without bodies, short URLs and a whitelist of request
+  headers. Private addresses and IP literals are refused, and every
+  request is logged (`journalctl --user -u agent-sandbox-squid`).
+- **Credential gateway.** A Caddy instance on the internal network
+  (192.0.2.3:8080) fronts the API endpoints the agents talk to. It fetches
+  the credentials from OpenBao, HashiCorp Vault or a local JSON file and
+  adds them to requests; the keys never enter the sandbox. Without any
+  gateway routes configured, the gateway isn't started and the agents
+  have no API access.
+- **Output directory.** `/output` is a host directory mounted writable
+  into the sandbox (default `~/.local/share/agent-sandbox/output/<key>`,
+  one per workspace). Sandboxes can't push to remotes, so it is where
+  files leave: patches, diffs, reports. The agent is told, through
+  injected instructions, to save deliverables there and to give you the
+  real host path.
+- **Workspace persistence.** `/workspace` is your repository, mounted
+  with a per-workspace overlayfs upper/work directory, so the agent's
+  changes survive between sessions without touching the real files.
+  `-R` discards the saved overlay (after you export what you want).
+- **Sandbox home.** Each sandbox gets a home under
+  `~/.local/share/agent-sandbox/homes/<name>`, seeded from a home
+  template (`~/.config/agent-sandbox/skel`). The template is scanned
+  for things that look like credentials before it is used.
+- **Instructions.** Every agent receives sandbox instructions (output
+  rules, proxy behaviour) via a read-only mount: a managed CLAUDE.md in
+  `/etc/claude-code` for Claude Code, the `instructions` list in
+  opencode's config, and a managed block in pi's AGENTS.md. Override the
+  text with `~/.config/agent-sandbox/instructions.md` (keep it free of
+  shell syntax, `<tags>`, `..` and backticks — it travels inside model
+  requests that gateways inspect).
+- **Safety rails.** Writable mount points may not be (or overlap) your
+  `$HOME` or anything the host trusts (`~/.config`, `~/.ssh`,
+  `~/.npmrc`, ...), the output dir must not overlap the workspace,
+  environment entries named like credentials or proxies are refused,
+  and directories are scanned for token patterns before they are made
+  readable from the sandbox.
 
-## Roadmap
+## Requirements
 
-* Support more agents
-* Support more endpoints with opencode
-* Make container somewhat configurable
+- `podman` (with systemd quadlet user services and linger enabled)
+- `krun`, and `crun` compiled with krun support (`crun --version`
+  shows `LIBKRUN`)
+- `flock`
+- For the default base image: archlinux container base; the
+  archlinux and debian templates are built-in
+  (`AGENT_CONTAINER_BASE`)
+
+## Usage
+
+```
+usage: agent [Options] [workspace] [-- agent_options]
+```
+
+- `-h` — help
+- `-n NAME` — name the sandbox; its home
+  `~/.local/share/agent-sandbox/homes/NAME` is shared by every workspace
+  launched with `-n NAME`
+- `-H HOME` — use this HOME directory for the sandbox (default: a
+  separate home per workspace)
+- `-O DIR` — directory to save output (default:
+  `~/.local/share/agent-sandbox/output/<workspace key>`)
+- `-C` — (re-)install `~/.config/agent-sandbox/Containerfile` from
+  template (your copy is kept with a timestamp)
+- `-N` — (re-)install the network definition files from template
+- `-Q` — rebuild and restart the squid egress proxy (egress config
+  changes apply on their own at the next launch)
+- `-R` — discard the agent's saved changes to the workspace
+- `-G` — rebuild and restart the credential gateway (route changes
+  apply on their own at the next launch)
+- `-W` — read-only web: GET/HEAD to any public HTTPS site (decrypted
+  and filtered; small amounts of data can still leave in URLs)
+- `-b` — (re-)build the sandbox container and exit
+- `-c` — run with Claude Code · `-o` — opencode · `-p` — pi
+- `-s` — run a bash shell in the sandbox
+- `-r` — run a bash shell **as root** in the sandbox
+- `-t` / `-T` — run inside tmux / do not (default: tmux, prefix `C-a`)
+
+Anything after `--` is passed to the agent. With no option, the
+`default_agent` from the config runs (default: claude).
+
+Examples:
+
+```sh
+agent                          # claude in the current directory
+agent -p ~/dev/proj            # pi in ~/dev/proj
+agent -s -n mybox              # bash in a shared sandbox named mybox
+agent -H ~/work/home -n mybox  # same, with HOME at ~/work/home
+agent -O ~/drop -W -o          # opencode with read-only web, output to ~/drop
+agent -c -- --model opus       # claude with extra options
+agent -- -h                    # just see the agent's own help
+```
+
+## Configuration
+
+`~/.config/agent-sandbox/config` (bash; created with commented defaults
+on first use). Generated state lives in
+`$XDG_STATE_HOME/agent-sandbox` (default `~/.local/state/agent-sandbox`):
+the squid image/config/CA, the gateway image/config, the sandbox config
+mount, and Claude's managed settings. Your files under `~/.config` are
+never overwritten.
+
+```sh
+# --- basics -----------------------------------------------------------
+# default_agent=claude           # claude | opencode | pi | bash
+# use_tmux=true
+# AGENT_CONTAINER_BASE=archlinux # archlinux | debian
+
+# --- credential gateway ----------------------------------------------
+# gateway_secrets_backend=openbao   # openbao | vault | file
+# gateway_secrets_addr=https://vault.example.com
+# gateway_secrets_cacert=           # PEM, if privately signed
+# gateway_secrets_file=$HOME/.config/agent-sandbox/secrets.json
+# gateway_openbao_image=quay.io/openbao/openbao:latest
+# gateway_vault_image=docker.io/hashicorp/vault:latest
+# gateway_secret_field=api_key      # default field for routes
+
+# Routes: one entry per API. With none, the gateway isn't run and the
+# agents have no API access. Keys:
+#   name=NAME         path prefix in the sandbox: http://192.0.2.3:8080/NAME/...
+#   upstream=URL      http(s)://host[:port][/path prefix]
+#   secret=PATH       OpenBao KV v2 path (secret/data/...) holding the credential
+#   field=FIELD       field in that secret (default: gateway_secret_field)
+#   auth=...          bearer | header:NAME | header:NAME:SCHEME |
+#                     basic:USER | basic-field:USERFIELD
+#   allow=M:/path,... methods/paths the sandbox may use (everything else
+#                     is refused); M = GET HEAD POST PUT PATCH DELETE ANY, *
+#                     is a wildcard. May be repeated.
+#   cacert=FILE       PEM to trust for a privately signed upstream
+#   git=PREFIX,...    URL prefixes git should send through this route
+#                     (becomes GIT_CONFIG url.insteadOf, takes precedence
+#                     over the repo's own config)
+gateway_routes=(
+  "name=anthropic upstream=https://api.anthropic.com
+   secret=secret/data/agent-sandbox/anthropic auth=header:X-Api-Key
+   allow=POST:/v1/messages,POST:/v1/messages/count_tokens,GET:/v1/models,GET:/v1/models/*"
+)
+
+# --- internet access (HTTPS only; host.example or .example) ----------
+#   egress_allow:    full access, tunnelled (squid sees only the host name)
+#   egress_readonly: downloads only — decrypted, GET/HEAD, no bodies,
+#                    URLs up to egress_max_url chars, common headers only.
+#                    git clone over HTTPS needs POST, so use egress_allow
+#                    or a gateway route for it.
+# -W gives one sandbox the readonly rules for every public HTTPS site.
+egress_allow=( )          # e.g. .github.com .githubusercontent.com
+egress_readonly=( )       # e.g. registry.npmjs.org pypi.org
+# egress_max_url=2048     # 256..16384
+
+# --- extra environment for the sandbox --------------------------------
+# NAME=value; @GATEWAY@ becomes the gateway's URL. Never credentials:
+# names that look like secrets or proxies are refused.
+sandbox_env=( )
+
+# --- container security options (host-side VMM process) ---------------
+# sandbox_apparmor_profile=          # a loaded profile name; needs rootful
+#                                    # podman (rootless refuses profiles)
+# sandbox_seccomp_profile=default    # default | path | unconfined | ""
+```
+
+With `sandbox_seccomp_profile` unset or `""`, podman's own default
+seccomp behaviour applies; `"default"` resolves to the host's default
+profile (usually `/usr/share/containers/seccomp.json`); a path is used
+as-is (`"default"` is not a valid path — podman treats the value as a
+file).
+
+With `gateway_secrets_backend=file`, the credentials live in
+`secrets.json` on your machine (`{"name": {"field": "value"}}`,
+readable only by you) and are re-loaded on change. With openbao/vault,
+the gateway logs in with AppRole using `~/.config/agent-sandbox/approle/{role_id,secret_id}`
+and keeps the keys out of the sandbox.
+
+### Agent configuration and home template
+
+- `~/.config/agent-sandbox/agents/` — the agents' own configs, edited by
+  you, with `@GATEWAY@` replaced by the gateway URL:
+  `claude-managed-settings.json` (managed settings, mounted to
+  `/etc/claude-code`), `claude-managed-mcp.json` (optional),
+  `opencode.json`, `pi-models.json`. Starter files are written once
+  when missing and never overwritten; the Anthropic entries expect a
+  route named `anthropic`.
+- `~/.config/agent-sandbox/skel/` — home template copied into new
+  sandbox homes (scanned for credentials).
+- `~/.config/agent-sandbox/instructions.md` — replaces the built-in
+  sandbox instructions (see above).
+- `~/.config/agent-sandbox/Containerfile` — the sandbox image
+  definition (archlinux or debian base, pre-installed with podman,
+  claude-code, pi, opencode, git/vim/tmux/toolchains, user `node`,
+  workdir `/workspace`). `-C` regenerates it from the template.
+
+### Environment variables
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CPU_SHARES` | 512 | podman cpu-shares of the sandbox |
+| `CPUS` | 1 | podman `--cpus` |
+| `MEMORY` | 512m | podman `--memory` |
+| `SWAP` | 512m | podman `--memory-swap` |
+| `AGENT_CONTAINER_BASE` | archlinux | archlinux or debian Containerfile |
+
+### Where things live
+
+| Path (host) | What |
+|---|---|
+| `~/.config/agent-sandbox/config` | your config (sourced as bash) |
+| `~/.config/agent-sandbox/agents/` | agent configs with `@GATEWAY@` |
+| `~/.config/agent-sandbox/approle/` | AppRole credentials for openbao/vault |
+| `~/.config/agent-sandbox/skel/` | sandbox home template |
+| `~/.config/agent-sandbox/Containerfile` | sandbox image definition |
+| `~/.config/agent-sandbox/secrets.json` | credentials for the `file` backend |
+| `~/.config/containers/systemd/agent-sandbox-*` | generated quadlets (squid, gateway, networks) |
+| `~/.local/state/agent-sandbox/` | generated state: images, config, CAs |
+| `~/.local/share/agent-sandbox/homes/<name>` | sandbox homes |
+| `~/.local/share/agent-sandbox/workspaces/<key>/` | workspace overlay upper/work |
+| `~/.local/share/agent-sandbox/output/<key>` | default output directories |
+
+## Notes
+
+- Only up to 64 concurrent `-W` sandboxes (fixed read-only-web address
+  range 192.0.2.64/26).
+- Two sandboxes can't use the same workspace at once (flock on the
+  overlay).
+- A container name collision is resolved automatically (a suffix is
+  added); the first name is preferred.
+- Logs: `journalctl --user -u agent-sandbox-squid` (egress),
+  `agent-sandbox-gateway` (API calls).
