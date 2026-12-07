@@ -65,10 +65,24 @@ credential gateway).
   with a per-workspace overlayfs upper/work directory, so the agent's
   changes survive between sessions without touching the real files.
   `-R` discards the saved overlay (after you export what you want).
-- **Sandbox home.** Each sandbox gets a home under
-  `~/.local/share/agent-sandbox/homes/<name>`, seeded from a home
-  template (`~/.config/agent-sandbox/skel`). The template is scanned
-  for things that look like credentials before it is used.
+- **Sandbox home.** Ephemeral by default: every launch gets a fresh home
+  seeded from the home template, deleted on exit — nothing the agent
+  plants in its own home (dotfile hooks, saved state) survives a
+  session. `-E` or `ephemeral_home=false` uses the persistent homes
+  under `~/.local/share/agent-sandbox/homes/<name>` instead (per named
+  sandbox or per workspace). Home subpaths listed in `ephemeral_home_persist`
+  (default: pi's whole state dir `~/.pi/agent`, so sessions, login and
+  installed packages survive) persist across launches: each is kept in
+  `~/.local/share/agent-sandbox/keep/<home key>/p<i>` and appears in the
+  home as a symlink to it, so tools keep their normal paths. Pick and
+  choose — e.g. `(.pi/agent/sessions)` keeps only pi's history (pi then
+  re-authenticates each launch), or add other tools' state dirs. The
+  template is the global skel
+  (`~/.config/agent-sandbox/skel`), with per-sandbox overrides from
+  `~/.config/agent-sandbox/home-overrides/<home key>/` layered on top; both
+  are scanned for things that look like credentials before use, and
+  template files are re-copied into the home on every launch, so they
+  always beat anything the agent saved there.
 - **Instructions.** Every agent receives sandbox instructions (output
   rules, proxy behaviour) via a read-only mount: a managed CLAUDE.md in
   `/etc/claude-code` for Claude Code, the `instructions` list in
@@ -100,11 +114,13 @@ usage: agent [Options] [workspace] [-- agent_options]
 ```
 
 - `-h` — help
-- `-n NAME` — name the sandbox; its home
-  `~/.local/share/agent-sandbox/homes/NAME` is shared by every workspace
-  launched with `-n NAME`
-- `-H HOME` — use this HOME directory for the sandbox (default: a
-  separate home per workspace)
+- `-n NAME` — name the sandbox; persistent homes are then shared per
+  name at `~/.local/share/agent-sandbox/homes/NAME`, and the home
+  template is `~/.config/agent-sandbox/home-overrides/NAME` layered over
+  the global skel
+- `-H HOME` — use this HOME directory for the sandbox (default: an
+  ephemeral home, seeded from the template on every launch)
+- `-E` — use the persistent home for this launch
 - `-O DIR` — directory to save output (default:
   `~/.local/share/agent-sandbox/output/<workspace key>`)
 - `-C` — (re-)install `~/.config/agent-sandbox/Containerfile` from
@@ -131,8 +147,8 @@ Examples:
 ```sh
 agent                          # claude in the current directory
 agent -p ~/dev/proj            # pi in ~/dev/proj
-agent -s -n mybox              # bash in a shared sandbox named mybox
-agent -H ~/work/home -n mybox  # same, with HOME at ~/work/home
+agent -s -E -n mybox           # bash in the persistent home of sandbox mybox
+agent -H ~/work/home -n mybox  # home at ~/work/home (overrides still from home-overrides/mybox)
 agent -O ~/drop -W -o          # opencode with read-only web, output to ~/drop
 agent -c -- --model opus       # claude with extra options
 agent -- -h                    # just see the agent's own help
@@ -151,6 +167,8 @@ never overwritten.
 # --- basics -----------------------------------------------------------
 # default_agent=claude           # claude | opencode | pi | bash
 # use_tmux=true
+# ephemeral_home=true            # false: persistent homes (-E does it per launch)
+# ephemeral_home_persist=(.pi/agent)  # home subpaths that persist across launches
 # AGENT_CONTAINER_BASE=archlinux # archlinux | debian
 
 # --- credential gateway ----------------------------------------------
@@ -252,17 +270,24 @@ and keeps the keys out of the sandbox.
 | `~/.config/agent-sandbox/config` | your config (sourced as bash) |
 | `~/.config/agent-sandbox/agents/` | agent configs with `@GATEWAY@` |
 | `~/.config/agent-sandbox/approle/` | AppRole credentials for openbao/vault |
-| `~/.config/agent-sandbox/skel/` | sandbox home template |
+| `~/.config/agent-sandbox/skel/` | sandbox home template (global) |
+| `~/.config/agent-sandbox/home-overrides/<home key>/` | per-sandbox template overrides (win over the global skel) |
 | `~/.config/agent-sandbox/Containerfile` | sandbox image definition |
 | `~/.config/agent-sandbox/secrets.json` | credentials for the `file` backend |
 | `~/.config/containers/systemd/agent-sandbox-*` | generated quadlets (squid, gateway, networks) |
 | `~/.local/state/agent-sandbox/` | generated state: images, config, CAs |
-| `~/.local/share/agent-sandbox/homes/<name>` | sandbox homes |
+| `~/.local/share/agent-sandbox/homes/<name>` | persistent sandbox homes (`-E` / `ephemeral_home=false`); `ephemeral.*` are per-launch homes |
+| `~/.local/share/agent-sandbox/keep/<home key>/` | persisted home subpaths for ephemeral homes (`ephemeral_home_persist`); `p<i>` = the i-th entry, surfaced in the home as a symlink. With `-E` the home itself persists, so this is unused |
+
+(`home key` = the `-n NAME` when given, else the workspace key — the same
+key as the persistent home.)
 | `~/.local/share/agent-sandbox/workspaces/<key>/` | workspace overlay upper/work |
 | `~/.local/share/agent-sandbox/output/<key>` | default output directories |
 
 ## Notes
 
+- A sandbox killed with SIGKILL may leave its `homes/ephemeral.*`
+  directory behind; it is safe to remove.
 - Only up to 64 concurrent `-W` sandboxes (fixed read-only-web address
   range 192.0.2.64/26).
 - Two sandboxes can't use the same workspace at once (flock on the

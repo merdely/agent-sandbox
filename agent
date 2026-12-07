@@ -403,6 +403,24 @@ sandbox_home=
 agents=(claude opencode pi bash)
 default_agent=claude
 use_tmux=true
+# The sandbox home is ephemeral by default: a fresh directory seeded from
+# the home template on every launch, deleted on exit, so nothing the agent
+# plants in its own home (dotfile hooks, saved state) survives a session.
+# -E or ephemeral_home=false uses the persistent homes instead
+# (~/.local/share/$progname/homes/...), and per-name template overrides in
+# ~/.config/$progname/home-overrides/NAME are layered over the global skel.
+ephemeral_home=true
+# Home subpaths that persist across launches of an ephemeral home.
+# Each entry (relative to the home, e.g. .pi/agent for pi's whole state:
+# sessions, logins, installed packages) is stored in
+# ~/.local/share/$progname/keep/<home key>/p<i> (i = position in this
+# list) and appears in the home as a symlink to a top-level bind mount
+# of it, so tools keep using their normal paths. The template seeds each
+# one on its first launch; afterwards its contents survive as-is, changes
+# included. Pick and choose: (.pi/agent/sessions) keeps only pi's history
+# (pi re-authenticates each launch); () keeps nothing. Ignored with -E,
+# where the home itself persists.
+ephemeral_home_persist=(.pi/agent)
 : "${AGENT_CONTAINER_BASE:=archlinux}"
 
 # Credential gateway settings (override in ~/.config/$progname/config)
@@ -1207,6 +1225,39 @@ if [[ -d /opt/sandbox-skel ]]; then
   fi
 fi
 
+# Persistent subpaths of an ephemeral home (SANDBOX_PERSIST_LIST, set by
+# the host: one home-relative path per line, i = line number, mounted at
+# /opt/persist-p<i>). Each home path becomes a symlink to its mount. The
+# template's copy (just placed in the fresh home) seeds the mount on its
+# first launch; afterwards the mount's own contents win.
+if [[ -n "${SANDBOX_PERSIST_LIST:-}" ]]; then
+  i=0
+  while IFS= read -r rel; do
+    [[ -n "$rel" ]] || continue
+    src=/opt/persist-p$i
+    dst=$HOME/$rel
+    if [[ ! -d $src ]]; then
+      echo "sandbox: persistent mount missing for $rel: $src" >&2
+    else
+      if [[ -z "$(ls -A -- "$src" 2>/dev/null)" && -d $dst ]]; then
+        cp -R -P -- "$dst"/. "$src"/ 2>/dev/null ||
+          echo "sandbox: could not seed $src from the home template" >&2
+      fi
+      if [[ -L $dst || -e $dst ]]; then
+        if ! rm -rf -- "$dst" 2>/dev/null; then
+          echo "sandbox: could not remove $dst for the persistent mount" >&2
+          i=$((i+1))
+          continue
+        fi
+      fi
+      mkdir -p -- "${dst%/*}" 2>/dev/null
+      ln -s -- "$src" "$dst" 2>/dev/null ||
+        echo "sandbox: could not link $dst to $src" >&2
+    fi
+    i=$((i+1))
+  done <<< "$SANDBOX_PERSIST_LIST"
+fi
+
 # Trust the egress proxy's CA (it signs the sites squid decrypts): the
 # image's CA bundle plus it, for tools that take a bundle (SSL_CERT_FILE...)
 if [[ -r /opt/sandbox-config/squid-ca.pem ]]; then
@@ -1354,6 +1405,8 @@ write_default_config() {
 
 # default_agent=claude                 # claude | opencode | pi | bash
 # use_tmux=true
+# ephemeral_home=true                  # false: persistent homes (-E does it per launch)
+# ephemeral_home_persist=(.pi/agent)    # home subpaths kept across ephemeral launches (keep/<home key>/p<i>)
 
 # Where the gateway gets the credentials it adds (they never enter the sandbox)
 # gateway_secrets_backend=openbao      # openbao | vault | file
@@ -1405,15 +1458,23 @@ if [[ "$use_tmux" != true && "$use_tmux" != false ]]; then
   use_tmux=true
 fi
 
+if [[ "$ephemeral_home" != true && "$ephemeral_home" != false ]]; then
+  echo "Warning: ephemeral_home must be true or false - using true" >&2
+  ephemeral_home=true
+fi
+
 usage() {
   echo "usage: ${0##*/} [Options] [workspace] [-- agent_options]"
   echo
   echo "Options:"
   echo "  -h      : this help text"
-  echo "  -n NAME : Name the sandbox; its home ~/.local/share/$progname/homes/NAME"
-  echo "            is then shared by every workspace launched with -n NAME"
-  echo "  -H HOME : Use this HOME directory for the sandbox"
-  echo "            (default: a separate home per workspace)"
+  echo "  -n NAME : Name the sandbox; persistent homes are then shared per"
+  echo "            name at ~/.local/share/$progname/homes/NAME, and the"
+  echo "            home template is ~/.config/$progname/home-overrides/NAME"
+  echo "            layered over the global skel"
+  echo "  -H HOME : Use this HOME directory for the sandbox (default: an"
+  echo "            ephemeral home seeded from the template on every launch)"
+  echo "  -E      : Use the persistent home for this launch"
   echo "  -O DIR  : Directory to save output (default: $output_dir/WS_KEY)"
   echo "  -C      : (re-)install ~/.config/$progname/Containerfile from template"
   echo "  -N      : (re-)install network definition files from template"
@@ -1447,7 +1508,7 @@ name_given=false
 output_dir=~/.local/share/"$progname"/output
 output_dir_set=false
 # shellcheck disable=2034
-while getopts ":hn:H:O:CNQRGWbcopsrtT" opt; do
+while getopts ":hn:H:O:CNQRGEWbcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ; name_given=true ;;
     H) sandbox_home=$OPTARG ;;
@@ -1484,6 +1545,7 @@ while getopts ":hn:H:O:CNQRGWbcopsrtT" opt; do
     r) agent=bash ; podman_args+=(-u root) ;;
     t) use_tmux=true ;;
     T) use_tmux=false ;;
+    E) ephemeral_home=false ;;
     h) usage ;;
     :) echo "-$OPTARG requires an argument" ; exit 1 ;;
     \?) echo "Unknown option: -$OPTARG" ; exit 1 ;;
@@ -1579,6 +1641,16 @@ fi
 ws_key=$(printf '%s' "$workspace" | sha256sum | cut -c1-16)-${workspace##*/}
 ws_key=${ws_key//[^A-Za-z0-9._-]/_}
 
+# Key for per-sandbox persistent state (home, home-overrides, kept
+# subpaths): the sandbox name when -n is given, else the workspace key
+# (the same key the persistent home uses). Without this, every no-name
+# sandbox would share one keep/ and override dir.
+if $name_given; then
+  home_key=$sandbox_name
+else
+  home_key=$ws_key
+fi
+
 # Output directory: writable by the agent, so it gets the same checks as the
 # other writable mounts, and must not overlap the workspace (the agent would
 # be writing into your real files) or anything the host trusts.
@@ -1597,11 +1669,18 @@ output_host=$output_dir
 real_home=$(realpath -- "$HOME") || exit 1
 [[ "$output_host" == "$real_home"/* ]] && output_host="~${output_host#"$real_home"}"
 
-# Sandbox home per workspace
-# -n NAME shares a named home on purpose
+# Sandbox home
+# -n NAME names the home (persistent homes are shared per name)
 # -H uses the given directory
+# Default: an ephemeral home - fresh from the template on every launch,
+# deleted on exit (ephemeral_home=false or -E: the persistent homes)
+ephemeral_home_dir=
 if [[ -z "$sandbox_home" ]]; then
-  if $name_given; then
+  if $ephemeral_home; then
+    mkdir -p -- "$HOME/.local/share/$progname/homes" || exit 1
+    sandbox_home=$(mktemp -d "$HOME/.local/share/$progname/homes/ephemeral.XXXXXX") || exit 1
+    ephemeral_home_dir=$sandbox_home
+  elif $name_given; then
     sandbox_home=$HOME/.local/share/$progname/homes/$sandbox_name
   else
     sandbox_home=$HOME/.local/share/$progname/homes/$ws_key
@@ -1672,23 +1751,38 @@ fi
 check_mount_path "$sandbox_home" "sandbox home"
 mkdir -p -- "$sandbox_home" || exit 1
 
-# Home template
-skel_dir=$HOME/.config/$progname/skel
-mkdir -p -- "$skel_dir" || exit 1
+# Home template: the global skel, plus per-sandbox overrides in
+# home-overrides/$sandbox_name (which win). Every file in it is re-copied
+# into the home on every launch by init.sh, so it always beats anything
+# the agent saved there.
+skels_dir=$HOME/.config/$progname/skel
+overrides_dir=$HOME/.config/$progname/home-overrides
+mkdir -p -- "$skels_dir" || exit 1
 check_skel() {
-  local found
-  found=$(find "$skel_dir" \( -name .credentials.json -o -name auth.json \
-            -o -name '.env' -o -name '*.pem' -o -name '*.key' -o -name 'id_*' \
-            -o -name .netrc -o -name .npmrc -o -name .git-credentials \) -print 2>/dev/null)
-  if [[ -n "$found" ]]; then
-    echo "Error: the home template $skel_dir contains files that look like credentials:" >&2
-    printf '%s\n' "$found" | sed 's/^/  /' >&2
-    echo "Everything in it is copied into every sandbox home, where the agent can read it." >&2
-    return 1
-  fi
-  scan_for_secrets "$skel_dir"
+  local dir found
+  for dir in "$skels_dir" "$overrides_dir"; do
+    [[ -d "$dir" ]] || continue
+    found=$(find "$dir" \( -name .credentials.json -o -name auth.json \
+              -o -name '.env' -o -name '*.pem' -o -name '*.key' -o -name 'id_*' \
+              -o -name .netrc -o -name .npmrc -o -o -name .git-credentials \) -print 2>/dev/null)
+    if [[ -n "$found" ]]; then
+      echo "Error: the home template $dir contains files that look like credentials:" >&2
+      printf '%s\n' "$found" | sed 's/^/  /' >&2
+      echo "Everything in it is copied into every sandbox home, where the agent can read it." >&2
+      return 1
+    fi
+  done
+  scan_for_secrets "$skels_dir" "$overrides_dir"
 }
 check_skel || exit 1
+
+# The effective template: the global skel, then this sandbox's overrides
+skel_mount=$skels_dir
+if [[ -d "$overrides_dir/$home_key" ]]; then
+  skel_mount=$(mktemp -d "$state_dir"/skel.XXXXXX) || exit 1
+  cp -R -- "$skels_dir"/. "$skel_mount"/ || exit 1
+  cp -R -- "$overrides_dir/$home_key"/. "$skel_mount"/ || exit 1
+fi
 
 # Write stdin to $sandbox_home/$1 unless it already exists
 install_dotfile() {
@@ -1713,7 +1807,7 @@ skel() {
 }
 
 needs_dotfile() {
-  [[ -e "$skel_dir/$1" || -L "$skel_dir/$1" ]] && return 1
+  [[ -e "$skel_mount/$1" || -L "$skel_mount/$1" ]] && return 1
   [[ -L "$sandbox_home/$1" || ! -e "$sandbox_home/$1" ]]
 }
 
@@ -1739,6 +1833,10 @@ cleanup() {
   echo "Cleaning up sandbox..." >&2
   podman stop "$sandbox_name" 2>/dev/null || true
   podman rm "$sandbox_name" 2>/dev/null || true
+  [[ -n "${ephemeral_home_dir:-}" ]] && rm -rf -- "$ephemeral_home_dir"
+  if [[ -n "${skel_mount:-}" && "$skel_mount" != "$skels_dir" ]]; then
+    rm -rf -- "$skel_mount"
+  fi
 }
 
 trap cleanup EXIT
@@ -1809,6 +1907,38 @@ if [[ -n "$sandbox_apparmor_profile" ]]; then
   fi
 fi
 
+# Persistent subpaths of an ephemeral home (ephemeral_home_persist). Each
+# entry is a top-level bind mount keep/<home key>/p<i> at
+# /opt/persist-p<i> - nested mounts inside the home don't work in the
+# krun setup; init.sh turns the home path into a symlink to the mount.
+# Nothing to persist when the home itself is persistent (-E).
+persist_opts=()
+persist_list=
+if [[ -n "$ephemeral_home_dir" ]]; then
+  i=0
+  for rel in "${ephemeral_home_persist[@]}"; do
+    rel=${rel#/}
+    rel=${rel#./}
+    if [[ -z "$rel" || "$rel" == "." ]]; then
+      continue
+    fi
+    if [[ "$rel" == ".." || "$rel" == ../* || "$rel" == */.. || "$rel" == */../* ]]; then
+      echo "Error: ephemeral_home_persist entry may not contain '..': $rel" >&2
+      exit 1
+    fi
+    if [[ "$persist_list" == *"$rel"$'\n'* ]]; then
+      continue
+    fi
+    mkdir -p -- "$HOME/.local/share/$progname/keep/$home_key/p$i" || exit 1
+    # (single level under the existing /opt, like /opt/sandbox-config:
+    # the rootfs is read-only, so the runtime cannot create new
+    # intermediate directories for the mountpoint)
+    persist_opts+=(-v "$HOME/.local/share/$progname/keep/$home_key/p$i:/opt/persist-p$i")
+    persist_list+="$rel"$'\n'
+    i=$((i+1))
+  done
+fi
+
 # Lock overlay_dir
 exec {overlay_lock}>"$overlay_lock_file"
 if ! flock -n "$overlay_lock"; then
@@ -1838,7 +1968,7 @@ podman run -it --rm \
   -v "$claude_managed_dir:/etc/claude-code:ro" \
   -v "$vm_config_dir:/opt/sandbox-config:ro" \
   -v "$output_dir:/output" \
-  -v "$skel_dir:/opt/sandbox-skel:ro" \
+  -v "$skel_mount:/opt/sandbox-skel:ro" \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
   -e TERM=xterm-256color \
@@ -1863,5 +1993,7 @@ podman run -it --rm \
   "${env_args[@]}" \
   "${podman_args[@]}" \
   "${security_opts[@]}" \
+  "${persist_opts[@]}" \
+  -e "SANDBOX_PERSIST_LIST=$persist_list" \
   "$progname" "${cmd[@]}" {overlay_lock}>&-
 
