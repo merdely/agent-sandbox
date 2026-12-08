@@ -15,17 +15,17 @@ credential gateway).
 ```
                  +--------------------------------------------------+
    your machine  |  host user space                                 |
-  +-------------+|  agent-sandbox-squid   egress proxy  192.0.2.2   |
-  |              |  agent-sandbox-gateway credential gw 192.0.2.3   |
+  +-------------+|  agent-sandbox-squid   egress proxy   (B+2)      |
+  |              |  agent-sandbox-gateway credential gw  (B+3)      |
   |              +-------------------|------------------------------+
-  |                                  | internal net 192.0.2.0/24
-  v                                  v
+  |                                  | this launch's own network B/29
+  v                                  v (shared with no other sandbox)
 +--------------------------------------------------+
 | sandbox microVM (krun, read-only, --dns none)    |
 |  /workspace  your repo (persistent overlay)     |
 |  /output     the only writable place that       |
 |              reaches your computer              |
-|  /home/node  sandbox home (per sandbox name)    |
+|  /home/node  sandbox home (fresh every launch)  |
 |  agent runs inside tmux, no DNS,                |
 |  all traffic via the squid proxy                |
 +--------------------------------------------------+
@@ -49,8 +49,8 @@ credential gateway).
   requests without bodies, short URLs and a whitelist of request
   headers. Private addresses and IP literals are refused, and every
   request is logged (`journalctl --user -u agent-sandbox-squid`).
-- **Credential gateway.** A Caddy instance on the internal network
-  (192.0.2.3:8080) fronts the API endpoints the agents talk to. It fetches
+- **Credential gateway.** A Caddy instance (`http://sandbox-gateway:8080`
+  in the sandbox) fronts the API endpoints the agents talk to. It fetches
   the credentials from OpenBao, HashiCorp Vault or a local JSON file and
   adds them to requests; the keys never enter the sandbox. Without any
   gateway routes configured, the gateway isn't started and the agents
@@ -191,7 +191,7 @@ never overwritten.
 
 # Routes: one entry per API. With none, the gateway isn't run and the
 # agents have no API access. Keys:
-#   name=NAME         path prefix in the sandbox: http://192.0.2.3:8080/NAME/...
+#   name=NAME         path prefix in the sandbox: http://sandbox-gateway:8080/NAME/...
 #   upstream=URL      http(s)://host[:port][/path prefix]
 #   secret=PATH       OpenBao KV v2 path (secret/data/...) holding the credential
 #   field=FIELD       field in that secret (default: gateway_secret_field)
@@ -293,12 +293,44 @@ and keeps the keys out of the sandbox.
 (`home key` = the `-n NAME` when given, else the workspace key — the same
 key as the persistent home.)
 
+## Networking
+
+Every launch gets its own internal podman network, a `/29` shared only
+with squid and the gateway, so sandboxes can't reach each other. squid
+and the gateway are attached to it for the launch (`podman network
+connect`) and detached when it ends; the network is then removed.
+
+| | pool | at once |
+|---|---|---|
+| normal sandboxes | `192.0.2.0/24`, `203.0.113.0/24` | 64 |
+| `-W` sandboxes | `198.51.100.0/24` | 32 |
+
+In a network with base address B: B+1 is the bridge, B+2 squid, B+3 the
+gateway, B+4 the sandbox. The pools are documentation ranges, which no
+DNS answer points into. squid gives read-only web access by source pool,
+and the gateway only answers addresses from the pools.
+
+The sandbox reaches squid by address (`http_proxy`, set per launch) and
+the gateway by name: `sandbox-gateway` is mapped in the sandbox's
+`/etc/hosts`, because the gateway's address differs per launch while the
+agent configs that hold its URL are shared.
+
+If squid or the gateway restarts, an `ExecStartPost` helper
+(`~/.local/state/agent-sandbox/connect-networks.sh`) attaches it to every
+running sandbox's network again. Networks left behind by a launch that
+didn't exit cleanly (SIGKILL, crash, reboot) are removed at the next
+launch. Networks are labelled `agent-sandbox.launch`:
+`podman network ls --filter label=agent-sandbox.launch`.
+
 ## Notes
 
 - A sandbox killed with SIGKILL may leave its `homes/ephemeral.*`
   directory behind; it is safe to remove.
-- Only up to 64 concurrent `-W` sandboxes (fixed read-only-web address
-  range 192.0.2.64/26).
+- Up to 64 concurrent sandboxes plus 32 concurrent `-W` sandboxes (one
+  launch network each; see Networking).
+- Sandboxes sharing a name (`-n NAME`) can't run at once while they keep
+  state (`ephemeral_home_persist`): the second launch is refused, since
+  both would write the same `keep/` directory.
 - Two sandboxes can't use the same workspace at once (flock on the
   overlay).
 - A container name collision is resolved automatically (a suffix is

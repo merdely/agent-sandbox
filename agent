@@ -27,7 +27,15 @@ fi
 #                    trust), GET and HEAD only, no request bodies, short URLs,
 #                    only common request headers
 #   -W sandboxes     the egress_readonly rules for every public HTTPS site
-#                    (they get a fixed address in 192.0.2.64/26)
+#                    (their launch networks come from the -W pool,
+#                    198.51.100.0/24)
+#
+# Sandbox networks: every launch gets its own internal /29, shared only
+# with squid and the gateway, so sandboxes can't reach each other. Normal
+# sandboxes draw from 192.0.2.0/24 and 203.0.113.0/24 (64 at once), -W
+# sandboxes from 198.51.100.0/24 (32 at once); documentation ranges, so
+# no DNS answer ever points into them. In a network with base address B:
+# B+1 the bridge, B+2 squid, B+3 the gateway, B+4 the sandbox.
 
 # Run quadlet's generator and reload systemd
 update_service_files() {
@@ -113,12 +121,12 @@ sslcrtd_program /usr/local/bin/security_file_certgen -s /var/spool/squid/ssl_db 
 sslcrtd_children 5 startup=1 idle=1
 tls_outgoing_options cafile=/etc/ssl/certs/ca-certificates.crt
 
-acl agent_src src 192.0.2.0/24
-acl web_src src 192.0.2.64/26
+acl agent_src src 192.0.2.0/24 198.51.100.0/24 203.0.113.0/24
+acl web_src src 198.51.100.0/24
 acl CONNECT method CONNECT
 acl https_port port 443
 acl to_ip_literal url_regex -i ^\[?[0-9a-f.:]+\]?:[0-9]+$
-acl to_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3 ::1 fc00::/7 fe80::/10
+acl to_private dst 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.168.0.0/16 198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3 ::1 fc00::/7 fe80::/10
 EOF
     printf 'acl full_dst dstdomain -n %s\n' "$allow"
     printf 'acl full_sni ssl::server_name %s\n' "$allow"
@@ -131,7 +139,7 @@ acl has_body req_header Content-Length [1-9]
 acl chunked req_header Transfer-Encoding .
 acl step1 at_step SslBump1
 
-# Only the sandbox network
+# Only the sandboxes' launch networks
 http_access deny !agent_src
 
 # Tunnels: HTTPS only, never to IP addresses. Private addresses are refused
@@ -186,6 +194,8 @@ strip_query_terms off
 
 cache deny all
 cache_mem 8 MB
+# The ICMP pinger needs a capability the container doesn't have
+pinger_enable off
 via off
 forwarded_for delete
 EOF
@@ -196,13 +206,12 @@ write_squid_quadlet() {
   {
     printf '[Unit]\n'
     printf 'Description=Squid egress proxy for %s sandboxes\n' "$progname"
-    printf 'After=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
-    printf 'Requires=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf 'After=%s-egress-network.service\n' "$progname"
+    printf 'Requires=%s-egress-network.service\n' "$progname"
     printf '\n'
     printf '[Container]\n'
     printf 'ContainerName=%s-squid\n' "$progname"
     printf 'Image=localhost/%s-squid:latest\n' "$progname"
-    printf 'Network=%s-internal.network:ip=192.0.2.2\n' "$progname"
     printf 'Network=%s-egress.network\n' "$progname"
     printf 'Volume=%s:/etc/squid/squid.conf:ro\n' "$squid_dir/squid.conf"
     printf 'Volume=%s:/etc/squid/ca:ro\n' "$squid_dir/ca"
@@ -211,18 +220,24 @@ write_squid_quadlet() {
     printf 'DropCapability=ALL\n'
     printf 'AddCapability=SETUID SETGID CHOWN DAC_OVERRIDE\n'
     printf 'Memory=192M\n'
+    # A cgroup limit on this container's tasks. (LimitNPROC would count every
+    # process and thread of your user, desktop included, and starve the
+    # ExecStartPost helper.)
+    printf 'PidsLimit=1000\n'
     printf 'SeccompProfile=/usr/share/containers/seccomp.json\n'
     printf 'Tmpfs=/run\n'
     printf 'Tmpfs=/var/log/squid\n'
     printf 'Tmpfs=/var/spool/squid\n'
     printf '\n'
     printf '[Service]\n'
+    printf '# Back onto the running sandboxes'"'"' networks after a restart ("-": a\n'
+    printf '# failure must not fail the service)\n'
+    printf 'ExecStartPost=-/bin/bash "%s" %s-squid squid\n' "$connect_helper" "$progname"
     printf 'Restart=on-failure\n'
     printf 'RestartSec=10\n'
     printf 'TimeoutStartSec=900\n'
     printf 'TimeoutStopSec=30\n'
     printf 'LimitNOFILE=65535\n'
-    printf 'LimitNPROC=1000\n'
     printf '\n'
     printf '[Install]\n'
     printf 'WantedBy=default.target\n'
@@ -271,28 +286,110 @@ ensure_squid() {
   printf '%s\n' "$sum" > "$squid_dir"/.applied
 }
 
-# A free fixed address in 192.0.2.64/26 for a -W sandbox
-pick_web_ip() {
-  local used n ids
-  ids=$(podman ps -q)
-  # shellcheck disable=2086
-  [[ -n "$ids" ]] && used=" $(podman inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' $ids 2>/dev/null | tr '\n' ' ') "
-  for n in $(shuf -i 64-127 2>/dev/null || seq 64 127); do
-    [[ "${used:- }" != *" 192.0.2.$n "* ]] && { printf '192.0.2.%s\n' "$n"; return 0; }
-  done
+## Launch networks (see "Sandbox networks" above)
+
+# Labels on a launch network: $progname.launch (marks it), .pid (the
+# launching process; the network is stale once that is gone), .squid and
+# .gateway (their addresses in it)
+
+# Is $1 (a container) attached to network $2?
+attached_to() {
+  local nets
+  nets=$(podman container inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$1" 2>/dev/null)
+  [[ " $nets " == *" $2 "* ]]
+}
+
+# Attach container $1 to network $2 at address $3 (fine if it already is:
+# its ExecStartPost helper may have been faster)
+connect_service() {
+  local err
+  attached_to "$1" "$2" && return 0
+  err=$(podman network connect --ip "$3" "$2" "$1" 2>&1) && return 0
+  attached_to "$1" "$2" && return 0
+  echo "Error: could not attach $1 to the sandbox network $2: $err" >&2
   return 1
 }
 
+# Detach squid and the gateway from launch network $1 and remove it
+remove_launch_network() {
+  local c
+  for c in "$progname"-squid "$progname"-gateway; do
+    attached_to "$c" "$1" && podman network disconnect -f "$1" "$c" &>/dev/null
+  done
+  podman network rm "$1" &>/dev/null ||
+    echo "Warning: could not remove the sandbox network $1 (podman network rm $1)" >&2
+}
+
+# Remove launch networks whose launching process is gone (SIGKILL, crash,
+# reboot)
+sweep_launch_networks() {
+  local net pid
+  while IFS= read -r net; do
+    [[ -n "$net" ]] || continue
+    pid=$(podman network inspect -f "{{index .Labels \"$progname.pid\"}}" "$net" 2>/dev/null)
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && continue
+    remove_launch_network "$net"
+  done < <(podman network ls -q --filter "label=$progname.launch" 2>/dev/null)
+}
+
+# Create launch network $1 in a free /29 of the pool (-W or normal). Sets
+# launch_squid_ip, launch_gateway_ip and launch_ip. podman refuses a subnet
+# that overlaps another network, which also settles races between
+# launches: on refusal, try the next one.
+create_launch_network() {
+  local p n b err='' bases=() prefixes
+  if $web_readonly; then prefixes=(198.51.100); else prefixes=(192.0.2 203.0.113); fi
+  for p in "${prefixes[@]}"; do
+    for n in {0..248..8}; do bases+=("$p.$n"); done
+  done
+  while IFS= read -r b; do
+    p=${b%.*} n=${b##*.}
+    if err=$(podman network create --internal --disable-dns \
+               --subnet "$b/29" --gateway "$p.$((n + 1))" \
+               --label "$progname.launch=1" --label "$progname.pid=$$" \
+               --label "$progname.squid=$p.$((n + 2))" \
+               --label "$progname.gateway=$p.$((n + 3))" \
+               "$1" 2>&1); then
+      launch_squid_ip=$p.$((n + 2))
+      launch_gateway_ip=$p.$((n + 3))
+      launch_ip=$p.$((n + 4))
+      return 0
+    fi
+  done < <(printf '%s\n' "${bases[@]}" | { shuf 2>/dev/null || cat; })
+  echo "Error: no free sandbox network ($( $web_readonly && echo '32 -W' || echo 64 ) sandboxes at most); last error: $err" >&2
+  return 1
+}
+
+# The ExecStartPost helper of squid and the gateway: after a (re)start,
+# put the container back onto every live launch network
+write_connect_helper() {
+  {
+    printf '#!/bin/bash\n'
+    printf '# Generated by %s; overwritten on every launch.\n' "$progname"
+    printf '# $1=container $2=label (squid|gateway) holding its address in each\n'
+    printf '# launch network. Never fails the service.\n'
+    printf 'podman=%q\nprogname=%q\n' "$(command -v podman)" "$progname"
+    cat <<'EOF'
+while IFS= read -r net; do
+  [ -n "$net" ] || continue
+  pid=$("$podman" network inspect -f "{{index .Labels \"$progname.pid\"}}" "$net" 2>/dev/null)
+  case $pid in ''|*[!0-9]*) continue ;; esac
+  kill -0 "$pid" 2>/dev/null || continue
+  ip=$("$podman" network inspect -f "{{index .Labels \"$progname.$2\"}}" "$net" 2>/dev/null)
+  [ -n "$ip" ] && "$podman" network connect --ip "$ip" "$net" "$1" >/dev/null 2>&1
+done < <("$podman" network ls -q --filter "label=$progname.launch" 2>/dev/null)
+exit 0
+EOF
+  } > "$connect_helper.tmp" && mv -f -- "$connect_helper.tmp" "$connect_helper"
+}
+
 update_network_defs() {
-  if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-internal.network ]]; then
-    {
-      printf '[Network]\n'
-      printf 'NetworkName=%s-internal\n' "$progname"
-      printf 'Subnet=192.0.2.0/24\n'
-      printf 'IPRange=192.0.2.128/25\n'
-      printf 'Internal=true\n'
-    } > "$HOME"/.config/containers/systemd/"$progname"-internal.network
+  # The single shared internal network of earlier versions
+  if [[ -e "$HOME"/.config/containers/systemd/"$progname"-internal.network ]]; then
+    rm -f -- "$HOME"/.config/containers/systemd/"$progname"-internal.network
   fi
+  mkdir -p -- "$state_dir" || exit 1
+  write_connect_helper || exit 1
 
   if $force_update || [[ ! -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
     {
@@ -444,7 +541,7 @@ gateway_secret_field=api_key                          # default secret field for
 
 # Gateway routes, one per entry (see GATEWAY.md). With none, the gateway
 # isn't run and the agents have no API access.
-#   name=NAME           path prefix in the sandbox: http://192.0.2.3:8080/NAME/...
+#   name=NAME           path prefix in the sandbox: http://sandbox-gateway:8080/NAME/...
 #   upstream=URL        http(s)://host[:port][/path prefix]
 #   secret=PATH         OpenBao KV v2 path (secret/data/...) holding the credential
 #   field=FIELD         field in that secret (default: $gateway_secret_field)
@@ -490,7 +587,10 @@ sandbox_apparmor_profile=
 sandbox_seccomp_profile=default
 
 ## Credential gateway
-gateway_ip=192.0.2.3
+# Its address differs per launch network, so sandboxes reach it by this
+# name (each launch maps it in /etc/hosts); @GATEWAY@ becomes
+# http://sandbox-gateway:8080
+gateway_host=sandbox-gateway
 gateway_port=8080
 
 # Yours (~/.config): edited by you, never overwritten
@@ -502,6 +602,7 @@ vm_config_dir=$state_dir/vm-config               # mounted at /opt/sandbox-confi
 claude_managed_dir=$state_dir/claude-managed     # mounted at /etc/claude-code
 gateway_dir=$state_dir/gateway                   # gateway image and config
 squid_dir=$state_dir/squid                       # squid image, config and CA
+connect_helper=$state_dir/connect-networks.sh    # squid/gateway ExecStartPost
 
 # Split gateway_routes into RT_* arrays, one index per route
 parse_routes() {
@@ -780,8 +881,11 @@ write_caddyfile_template() {
       route_snippet "$i"
     done
     printf '\nhttp://:%s {\n' "$gateway_port"
-    printf '\t# Listen only on the internal (sandbox) network\n'
-    printf '\tbind %s\n\tlog\n\n' "$gateway_ip"
+    printf '\tlog\n\n'
+    printf '\t# Only sandboxes: it listens on every launch network it is attached\n'
+    printf '\t# to, and those come and go, so it filters by source, not by bind\n'
+    printf '\t@outside not remote_ip 192.0.2.0/24 198.51.100.0/24 203.0.113.0/24\n'
+    printf '\thandle @outside {\n\t\tabort\n\t}\n\n'
     printf '\t# Refuse ".." path segments, raw or %%2e-encoded, so no request can\n'
     printf '\t# step outside the paths a route allows\n'
     # shellcheck disable=2016
@@ -901,7 +1005,7 @@ EOF
 
 # Install the agent configuration into the read-only mounts
 install_agent_configs() {
-  local base=http://$gateway_ip:$gateway_port src dst
+  local base=http://$gateway_host:$gateway_port src dst
   local -a pairs=(
     "claude-managed-settings.json:$claude_managed_dir/managed-settings.json"
     "claude-managed-mcp.json:$claude_managed_dir/managed-mcp.json"
@@ -909,6 +1013,11 @@ install_agent_configs() {
     "pi-models.json:$vm_config_dir/pi-models.json"
   )
   scan_for_secrets "$agents_dir" "$HOME"/.config/"$progname"/instructions.md || exit 1
+  # Earlier versions had the gateway at a fixed address
+  if grep -rlF 192.0.2.3 -- "$agents_dir" &>/dev/null || [[ "${sandbox_env[*]}" == *192.0.2.3* ]]; then
+    echo "Warning: 192.0.2.3 (the gateway's old address) appears in $agents_dir or sandbox_env;" >&2
+    echo "         use @GATEWAY@ instead (it becomes $base)" >&2
+  fi
   for src in "${pairs[@]}"; do
     dst=${src#*:} src=$agents_dir/${src%%:*}
     if [[ ! -e "$src" ]]; then
@@ -925,7 +1034,7 @@ install_agent_configs() {
 # git URL rewrites for routes with git=, as GIT_CONFIG_* environment
 # (takes precedence over any repo's own config)
 git_env_args() {
-  local base=http://$gateway_ip:$gateway_port i n=0 g gits=()
+  local base=http://$gateway_host:$gateway_port i n=0 g gits=()
   git_env=()
   for i in "${!RT_NAME[@]}"; do
     IFS=, read -ra gits <<< "${RT_GIT[i]}"
@@ -940,7 +1049,7 @@ git_env_args() {
 
 # sandbox_env as podman arguments
 sandbox_env_args() {
-  local base=http://$gateway_ip:$gateway_port kv
+  local base=http://$gateway_host:$gateway_port kv
   env_args=()
   for kv in "${sandbox_env[@]}"; do
     env_args+=(-e "${kv//@GATEWAY@/$base}")
@@ -1106,13 +1215,12 @@ update_gateway_quadlet() {
   {
     printf '[Unit]\n'
     printf 'Description=Credential gateway for %s sandboxes\n' "$progname"
-    printf 'After=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
-    printf 'Requires=%s-internal-network.service %s-egress-network.service\n' "$progname" "$progname"
+    printf 'After=%s-egress-network.service\n' "$progname"
+    printf 'Requires=%s-egress-network.service\n' "$progname"
     printf '\n'
     printf '[Container]\n'
     printf 'ContainerName=%s-gateway\n' "$progname"
     printf 'Image=localhost/%s-gateway:latest\n' "$progname"
-    printf 'Network=%s-internal.network:ip=%s\n' "$progname" "$gateway_ip"
     printf 'Network=%s-egress.network\n' "$progname"
     printf 'Volume=%s:/etc/gateway:ro\n' "$gateway_dir/etc"
     printf 'Environment=SECRETS_BACKEND=%s\n' "$gateway_secrets_backend"
@@ -1136,6 +1244,9 @@ update_gateway_quadlet() {
     printf 'Memory=128M\n'
     printf '\n'
     printf '[Service]\n'
+    printf '# Back onto the running sandboxes'"'"' networks after a restart ("-": a\n'
+    printf '# failure must not fail the service)\n'
+    printf 'ExecStartPost=-/bin/bash "%s" %s-gateway gateway\n' "$connect_helper" "$progname"
     printf 'Restart=on-failure\n'
     printf 'RestartSec=10\n'
     printf 'TimeoutStartSec=300\n'
@@ -1165,7 +1276,6 @@ wait_for_gateway() {
 }
 
 update_vm_config() {
-  local base=http://$gateway_ip:$gateway_port
   mkdir -p -- "$claude_managed_dir" "$vm_config_dir" || exit 1
 
   # Instructions for every agent (read-only inside the sandbox). Override with
@@ -1544,10 +1654,6 @@ while getopts ":hn:H:O:CNQRGEWbcopsrtT" opt; do
        update_containerfile
        exit ;;
     N) echo "Updating container network defintion files from template"
-       if [[ -e "$HOME"/.config/containers/systemd/"$progname"-internal.network ]]; then
-         cp -p "$HOME"/.config/containers/systemd/"$progname"-internal.network \
-           "$HOME"/.config/containers/systemd/"$progname"-internal.network."$(date +"%Y%m%d-%H%M%S")"
-       fi
        if [[ -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
          cp -p "$HOME"/.config/containers/systemd/"$progname"-egress.network \
            "$HOME"/.config/containers/systemd/"$progname"-egress.network."$(date +"%Y%m%d-%H%M%S")"
@@ -1555,7 +1661,7 @@ while getopts ":hn:H:O:CNQRGEWbcopsrtT" opt; do
        force_update=true
        update_network_defs
        update_service_files
-       systemctl --user restart "$progname"-{egress,internal}-network.service
+       systemctl --user restart "$progname"-egress-network.service
        exit ;;
     Q) squid_update=true ;;
     R) reset_overlay=true ;;
@@ -1712,6 +1818,7 @@ remove_sandbox_dir() {
 ephemeral_home_dir=
 skel_mount=
 skels_dir=
+launch_net=
 container_started=false
 cleanup() {
   if $container_started; then
@@ -1719,6 +1826,7 @@ cleanup() {
     podman stop "$sandbox_name" 2>/dev/null || true
     podman rm "$sandbox_name" 2>/dev/null || true
   fi
+  [[ -n "$launch_net" ]] && remove_launch_network "$launch_net"
   remove_sandbox_dir "$ephemeral_home_dir"
   if [[ -n "$skel_mount" && "$skel_mount" != "$skels_dir" ]]; then
     rm -rf -- "$skel_mount"
@@ -1768,10 +1876,7 @@ if [[ " ${agents[*]} " != *" $agent "* ]]; then
   exit 1
 fi
 
-# Verify podman networks exist
-if ! podman network exists "$progname"-internal; then
-  podman network create --internal --subnet 192.0.2.0/24 --ip-range 192.0.2.128/25 "$progname"-internal | grep -v "$progname"-internal
-fi
+# Verify podman networks exist (sandboxes get their own, per launch)
 if ! podman network exists "$progname"-egress; then
   podman network create "$progname"-egress | grep -v "$progname"-egress
 fi
@@ -1785,6 +1890,17 @@ ensure_squid
 # (secret-free) configuration that points at it
 ensure_gateway
 update_vm_config
+
+# Earlier versions put every sandbox on one shared network, which overlaps
+# the launch networks' pool. squid and the gateway were just restarted
+# without it (their quadlets changed), so only old sandboxes can hold it.
+if podman network exists "$progname"-internal; then
+  if ! podman network rm "$progname"-internal >/dev/null; then
+    echo "Error: the old shared network $progname-internal is still in use, probably by a sandbox started by an earlier version; exit it, then try again" >&2
+    exit 1
+  fi
+  echo "Removed the old shared sandbox network $progname-internal (sandboxes now get their own)" >&2
+fi
 
 # Create podman image, if necessary
 if ! podman image exists localhost/$progname:latest; then
@@ -1911,10 +2027,20 @@ done
 git_env_args
 sandbox_env_args
 
-# -W: a fixed address in squid's read-only web range
+# This launch's own network, shared only with squid and the gateway (-W:
+# from the pool squid gives read-only web access)
+sweep_launch_networks
+launch_net=$progname-net-$sandbox_name
+podman network exists "$launch_net" && launch_net=$launch_net-$$
+if ! create_launch_network "$launch_net"; then
+  launch_net=
+  exit 1
+fi
+connect_service "$progname"-squid "$launch_net" "$launch_squid_ip" || exit 1
+if [[ "$(podman container inspect -f '{{.State.Running}}' "$progname"-gateway 2>/dev/null)" == true ]]; then
+  connect_service "$progname"-gateway "$launch_net" "$launch_gateway_ip" || exit 1
+fi
 if $web_readonly; then
-  web_ip=$(pick_web_ip) || { echo "Error: no free address for a -W sandbox (64 at most)" >&2; exit 1; }
-  podman_args+=(--ip "$web_ip")
   echo "Read-only web: GET/HEAD to public HTTPS sites; requests are logged (journalctl --user -u $progname-squid)" >&2
 fi
 
@@ -1985,6 +2111,7 @@ normalize_home_rel() {
 # Nothing to persist when the home itself is persistent (-E).
 persist_opts=()
 persist_list=
+exec {keep_lock}</dev/null       # the keep dir's lock, when one is taken
 if [[ -n "$ephemeral_home_dir" ]]; then
   keep_dir=$HOME/.local/share/$progname/keep/$home_key
   persist_rels=()
@@ -2012,6 +2139,19 @@ if [[ -n "$ephemeral_home_dir" ]]; then
     done
     $dup || persist_rels+=("$rel")
   done
+  # One launch at a time per keep dir. Without -n the workspace lock below
+  # already ensures that; sandboxes sharing a name (-n) in different
+  # workspaces would otherwise write the same state at once, and SQLite
+  # (opencode) can't rely on file locks across two VMs.
+  if (( ${#persist_rels[@]} )); then
+    mkdir -p -- "$keep_dir" || exit 1
+    exec {keep_lock}>"$keep_dir/.lock"
+    if ! flock -n "$keep_lock"; then
+      echo "Error: another sandbox named '${sandbox_name_base:-$sandbox_name}' is running and using its kept state ($keep_dir)" >&2
+      echo "       Use another -n NAME, or ephemeral_home_persist=() for this one" >&2
+      exit 1
+    fi
+  fi
   i=0
   for rel in "${persist_rels[@]}"; do
     path_key=$(printf '%s' "$rel" | sha256sum | cut -c1-12)-${rel//[^A-Za-z0-9._-]/_}
@@ -2042,7 +2182,8 @@ podman run -it --rm \
   --name "$sandbox_name" \
   --hostname "$sandbox_name" \
   --runtime krun \
-  --network "$progname"-internal \
+  --network "$launch_net" \
+  --ip "$launch_ip" \
   --dns none \
   --userns keep-id:uid="$(id -u)",gid="$(id -g)" \
   --cap-drop=all \
@@ -2061,15 +2202,16 @@ podman run -it --rm \
   -v "$vm_config_dir:/opt/sandbox-config:ro" \
   -v "$output_dir:/output" \
   -v "$skel_mount:/opt/sandbox-skel:ro" \
+  --add-host "$gateway_host:$launch_gateway_ip" \
   -w /workspace \
   -e "SANDBOX_AGENT=$agent" \
   -e TERM=xterm-256color \
   -e LANG=en_US.UTF-8 \
   -e HOME=/home/node \
-  -e http_proxy=http://192.0.2.2:3128 \
-  -e https_proxy=http://192.0.2.2:3128 \
-  -e no_proxy=localhost,127.0.0.1,$gateway_ip \
-  -e NO_PROXY=localhost,127.0.0.1,$gateway_ip \
+  -e "http_proxy=http://$launch_squid_ip:3128" \
+  -e "https_proxy=http://$launch_squid_ip:3128" \
+  -e "no_proxy=localhost,127.0.0.1,$gateway_host,$launch_gateway_ip" \
+  -e "NO_PROXY=localhost,127.0.0.1,$gateway_host,$launch_gateway_ip" \
   -e OPENCODE_CONFIG=/opt/sandbox-config/opencode.json \
   -e NODE_USE_ENV_PROXY=1 \
   -e "SANDBOX_OUTPUT_HOST=$output_host" \
@@ -2087,5 +2229,5 @@ podman run -it --rm \
   "${security_opts[@]}" \
   "${persist_opts[@]}" \
   -e "SANDBOX_PERSIST_LIST=$persist_list" \
-  "$progname" "${cmd[@]}" {overlay_lock}>&-
+  "$progname" "${cmd[@]}" {overlay_lock}>&- {keep_lock}>&-
 

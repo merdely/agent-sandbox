@@ -1,12 +1,14 @@
 # Credential Gateway
 
 The gateway is a Caddy instance running as a podman user service
-(`agent-sandbox-gateway`) on the sandbox's internal network, listening at
-`http://192.0.2.3:8080`. It fronts the API endpoints the agents talk to
+(`agent-sandbox-gateway`), attached to each sandbox's own network and
+reached in the sandbox as `http://sandbox-gateway:8080` (the name is
+mapped in the sandbox's `/etc/hosts`, since the address differs per
+launch). It fronts the API endpoints the agents talk to
 and adds the credentials itself — **the keys never enter the sandbox**.
 Agent configurations in `~/.config/agent-sandbox/agents/` (and
 `sandbox_env` entries) refer to it through the `@GATEWAY@` placeholder,
-which becomes `http://192.0.2.3:8080`.
+which becomes `http://sandbox-gateway:8080`.
 
 With no routes configured, the gateway isn't started and the agents have
 no API access.
@@ -41,7 +43,7 @@ gateway_routes=(
 
 | Key | Meaning |
 |---|---|
-| `name=NAME` | Route name: lowercase letters, digits, `-`. In the sandbox the route lives at `http://192.0.2.3:8080/NAME/...` |
+| `name=NAME` | Route name: lowercase letters, digits, `-`. In the sandbox the route lives at `http://sandbox-gateway:8080/NAME/...` |
 | `upstream=URL` | `http(s)://host[:port][/path prefix]` of the real service |
 | `secret=PATH` | Where the credential lives (see [Secrets](#secrets)); required with `auth=` |
 | `field=FIELD` | Field holding the value (default: `gateway_secret_field`) |
@@ -100,10 +102,11 @@ missing, the gateway is not considered up and agent launches wait up to
 
 ## What the sandbox sees
 
-- The route URL `http://192.0.2.3:8080/NAME/...` — via `@GATEWAY@` in
+- The route URL `http://sandbox-gateway:8080/NAME/...` — via `@GATEWAY@` in
   `~/.config/agent-sandbox/agents/*` and in `sandbox_env` entries.
-  `no_proxy` includes the gateway address, so it never goes through the
-  egress proxy.
+  `no_proxy` includes the gateway's name and address, so it never goes
+  through the egress proxy. The gateway answers only addresses from the
+  sandbox networks' pools; anything else is dropped.
 - Whatever credentials the client sends (`Authorization`, `X-Api-Key`,
   `Proxy-Authorization`, `Cookie`) are stripped before the upstream,
   except the one header the route's `auth=` sets — so the agent can
