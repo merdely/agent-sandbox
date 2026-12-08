@@ -2194,7 +2194,7 @@ podman run -it --rm \
   --memory="${MEMORY:-512m}" \
   --memory-swap="${SWAP:-512m}" \
   --pids-limit=50 \
-  --tmpfs /tmp:rw,noexec,nosuid,size=100m \
+  --tmpfs /tmp:rw,noexec,nosuid,size=1000m \
   --tmpfs /var/tmp:rw,noexec,nosuid,size=100m \
   -v "$workspace:/workspace:O,upperdir=$overlay_dir/upper,workdir=$overlay_dir/work" \
   -v "$sandbox_home:/home/node" \
