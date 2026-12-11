@@ -533,6 +533,7 @@ ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencod
 #   file     a JSON file on this machine, readable only by you
 gateway_secrets_backend=openbao
 gateway_secrets_addr=                                 # openbao/vault: https://vault.example.com
+gateway_secrets_allow_http=false                      # openbao/vault: do not force https (false by default)
 gateway_secrets_cacert=                               # openbao/vault: PEM, if privately signed
 gateway_secrets_file=$HOME/.config/$progname/secrets.json   # file: {"name": {"field": "value"}}
 gateway_openbao_image=quay.io/openbao/openbao:latest
@@ -724,7 +725,8 @@ check_secrets_backend() {
   case $gateway_secrets_backend in
     openbao|vault)
       if [[ ! "$gateway_secrets_addr" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] &&
-           [[ ! "$gateway_secrets_addr" =~ ^http://127.0.0.1(:[0-9]+)?/?$ ]]; then
+           [[ ! "$gateway_secrets_addr" =~ ^http://127.0.0.1(:[0-9]+)?/?$ ]] &&
+           "${gateway_secrets_allow_http:-false}"; then
         echo "Error: gateway_secrets_addr must be set to https://host[:port]" >&2
         echo "       or http://127.0.0.1[:port] in ~/.config/$progname/config" >&2
         ok=1
@@ -1547,6 +1549,7 @@ write_default_config() {
 # Where the gateway gets the credentials it adds (they never enter the sandbox)
 # gateway_secrets_backend=openbao      # openbao | vault | file
 # gateway_secrets_addr=https://vault.example.com
+# gateway_secrets_allow_http=false
 # gateway_secrets_cacert=
 # gateway_secrets_file=$HOME/.config/agent-sandbox/secrets.json
 
