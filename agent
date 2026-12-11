@@ -726,7 +726,7 @@ check_secrets_backend() {
     openbao|vault)
       if [[ ! "$gateway_secrets_addr" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] &&
            [[ ! "$gateway_secrets_addr" =~ ^http://127.0.0.1(:[0-9]+)?/?$ ]] &&
-           "${gateway_secrets_allow_http:-false}"; then
+           ! "${gateway_secrets_allow_http:-false}"; then
         echo "Error: gateway_secrets_addr must be set to https://host[:port]" >&2
         echo "       or http://127.0.0.1[:port] in ~/.config/$progname/config" >&2
         ok=1
