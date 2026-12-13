@@ -262,6 +262,39 @@ and keeps the keys out of the sandbox.
   claude-code, pi, opencode, git/vim/tmux/toolchains, user `node`,
   workdir `/workspace`). `-C` regenerates it from the template.
 
+### Plugins and extensions
+
+Install agent add-ons (pi packages and extensions, Claude Code plugins)
+through the home template, not `ephemeral_home_persist`. Every fresh
+home then starts with them installed, and anything the agent changes
+in them is discarded at exit. Persisting `.pi/agent` or `.claude`
+instead would also keep whatever the agent planted there, and the
+agents run that code at start.
+
+- **pi:** in `skel/.pi/agent/`, a `settings.json` with
+  `"packages": ["git:github.com/obra/superpowers"]` and the package
+  cloned into `git/github.com/obra/superpowers`.
+- **Claude Code:** in `skel/.claude/`, `settings.json` with
+  `"enabledPlugins": {"superpowers@claude-plugins-official": true}`, and
+  in `skel/.claude/plugins/`: `installed_plugins.json`,
+  `known_marketplaces.json`, `cache/<marketplace>/<plugin>/<version>/`
+  and `marketplaces/<marketplace>/.claude-plugin/marketplace.json`.
+  Copy just the marketplace's `.claude-plugin/` directory, not the whole
+  marketplace clone: the clone contains `.npmrc` files and examples that
+  look like tokens, so the template's credential check refuses it, and
+  installed plugins run from `cache/` without it. Leave out
+  `cache/.../.in_use/`, which holds run-time markers.
+
+To add or update a plugin or package, install it in a sandbox and copy
+the files above to `/output`. Refresh the template from there. Paths
+inside `installed_plugins.json` point at `/home/node/...`, which is the
+same in every sandbox.
+
+Claude Code's transcripts persist like pi's sessions only when
+`.claude/projects` is in `ephemeral_home_persist`, next to
+`.pi/agent/sessions`. It is in the default list; a config that sets the
+list itself must include it.
+
 ### Environment variables
 
 | Variable | Default | Effect |
