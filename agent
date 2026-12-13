@@ -591,6 +591,10 @@ egress_max_url=2048
 # direct tunnel to these hosts (login, token refresh, API); no other
 # sandbox does.
 subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
+# true: Claude Code launches (agent -c, or default_agent=claude) use
+# subscription mode as if -A were given; -a uses the gateway instead.
+# Shells (-s, -r), pi and opencode are not affected.
+claude_subscription=false
 
 # Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
 # Never credentials: names that look like secrets or proxies are refused.
@@ -1620,6 +1624,7 @@ egress_readonly=(
 
 # -A (subscription mode): hosts Claude Code's own claude.ai login needs
 # subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
+# claude_subscription=false            # true: Claude Code launches use -A (-a: gateway)
 
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
@@ -1643,6 +1648,11 @@ fi
 if [[ "$use_tmux" != true && "$use_tmux" != false ]]; then
   echo "Warning: use_tmux must be true or false - using true" >&2
   use_tmux=true
+fi
+
+if [[ "$claude_subscription" != true && "$claude_subscription" != false ]]; then
+  echo "Warning: claude_subscription must be true or false - using false" >&2
+  claude_subscription=false
 fi
 
 if [[ "$ephemeral_home" != true && "$ephemeral_home" != false ]]; then
@@ -1672,7 +1682,9 @@ usage() {
   echo "            filtered; small amounts of data can still leave in URLs)"
   echo "  -A      : subscription mode: Claude Code uses your own claude.ai login"
   echo "            (Pro/Max) instead of the gateway; the agent can read that login."
-  echo "            Needs the default ephemeral home"
+  echo "            Needs the default ephemeral home. claude_subscription=true in"
+  echo "            the config makes it the default for Claude Code launches"
+  echo "  -a      : use the gateway for Claude Code (overrides claude_subscription)"
   echo "  -b      : (re-)build the container"
   echo "  -c      : run with claude"
   echo "  -o      : run with opencode"
@@ -1694,12 +1706,13 @@ gateway_update=false
 squid_update=false
 web_readonly=false
 subscription=false
+gateway_forced=false
 podman_args=()
 name_given=false
 output_dir=~/.local/share/"$progname"/output
 output_dir_set=false
 # shellcheck disable=2034
-while getopts ":hn:H:O:CNQRGEWAbcopsrtT" opt; do
+while getopts ":hn:H:O:CNQRGEWAabcopsrtT" opt; do
   case $opt in
     n) sandbox_name=$OPTARG ; name_given=true ;;
     H) sandbox_home=$OPTARG ;;
@@ -1725,6 +1738,7 @@ while getopts ":hn:H:O:CNQRGEWAbcopsrtT" opt; do
     G) gateway_update=true ;;
     W) web_readonly=true ;;
     A) subscription=true ;;
+    a) gateway_forced=true ;;
     b) build_only=true ;;
     c) agent=claude ;;
     o) agent=opencode ;;
@@ -1743,6 +1757,16 @@ done
 dashdash=0
 (( OPTIND > 1 )) && [[ "${*:OPTIND-1:1}" == -- ]] && dashdash=1
 shift $(( OPTIND - 1 ))
+
+# Subscription mode: -A, or claude_subscription=true for Claude Code
+# launches unless -a asks for the gateway
+if $subscription && $gateway_forced; then
+  echo "Error: -A and -a contradict each other" >&2
+  exit 1
+fi
+if $claude_subscription && [[ "$agent" == claude ]] && ! $gateway_forced; then
+  subscription=true
+fi
 
 # The sandbox name is used as a path component
 if [[ ! "$sandbox_name" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
@@ -1938,7 +1962,8 @@ trap 'exit 143' TERM
 # -A keeps only Claude Code's login between launches; a persistent home
 # would keep it where launches without -A can read it too
 if $subscription && { [[ -n "$sandbox_home" ]] || ! $ephemeral_home; }; then
-  echo "Error: -A needs the default ephemeral home (not -E, -H or ephemeral_home=false)" >&2
+  echo "Error: subscription mode (-A or claude_subscription=true) needs the default ephemeral home (not -E, -H or ephemeral_home=false)" >&2
+  $claude_subscription && echo "       Add -a to use the gateway for this launch instead" >&2
   exit 1
 fi
 
