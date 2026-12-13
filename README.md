@@ -64,11 +64,11 @@ credential gateway).
 - **Workspace persistence.** `/workspace` is your repository, mounted
   with a per-workspace overlayfs upper/work directory, so the agent's
   changes survive between sessions without touching the real files.
-  `-R` discards the saved overlay (after you export what you want).
+  `--reset` discards the saved overlay (after you export what you want).
 - **Sandbox home.** Ephemeral by default: every launch gets a fresh home
   seeded from the home template, deleted on exit — nothing the agent
   plants in its own home (dotfile hooks, saved state) survives a
-  session. `-E` or `ephemeral_home=false` uses the persistent homes
+  session. `--persistent` or `ephemeral_home=false` uses the persistent homes
   under `~/.local/share/agent-sandbox/homes/<name>` instead (per named
   sandbox or per workspace). Home subpaths listed in `ephemeral_home_persist`
   persist across launches. The default keeps only the agents' session
@@ -89,7 +89,7 @@ credential gateway).
   layered on top; both are scanned for things that look like credentials
   before use. The template is copied into the home at every launch
   without overwriting existing files: a fresh ephemeral home gets all of
-  it, while a persistent home (`-E`, `-H`) and the persisted subpaths
+  it, while a persistent home (`--persistent`, `--home`) and the persisted subpaths
   keep their own copies of files that are already there.
 - **Instructions.** Every agent receives sandbox instructions (output
   rules, proxy behaviour) via a read-only mount: a managed CLAUDE.md in
@@ -118,48 +118,72 @@ credential gateway).
 ## Usage
 
 ```
-usage: agent [Options] [workspace] [-- agent_options]
+usage: agent [Options] [agent_short_options] [workspace] [agent_options]
 ```
 
-- `-h` — help
-- `-n NAME` — name the sandbox; persistent homes are then shared per
+Options are long only, so short options can go to the agent:
+
+- `--help` — help
+- `--name NAME` — name the sandbox; persistent homes are then shared per
   name at `~/.local/share/agent-sandbox/homes/NAME`, and the home
   template is `~/.config/agent-sandbox/home-overrides/NAME` layered over
   the global skel (names starting with `ephemeral.` are reserved)
-- `-H HOME` — use this HOME directory for the sandbox (default: an
+- `--home HOME` — use this HOME directory for the sandbox (default: an
   ephemeral home, seeded from the template on every launch)
-- `-E` — use the persistent home for this launch
-- `-O DIR` — directory to save output (default:
+- `--persistent` — use the persistent home for this launch
+- `--output DIR` — directory to save output (default:
   `~/.local/share/agent-sandbox/output/<workspace key>`)
-- `-C` — (re-)install `~/.config/agent-sandbox/Containerfile` from
-  template (your copy is kept with a timestamp)
-- `-N` — (re-)install the network definition files from template
-- `-Q` — rebuild and restart the squid egress proxy (egress config
+- `--update-containerfile` — (re-)install
+  `~/.config/agent-sandbox/Containerfile` from template (your copy is
+  kept with a timestamp)
+- `--update-network` — (re-)install the network definition files from
+  template
+- `--update-squid` — rebuild and restart the squid egress proxy (egress
+  config changes apply on their own at the next launch)
+- `--reset` — discard the agent's saved changes to the workspace
+- `--update-gateway` — rebuild and restart the credential gateway (route
   changes apply on their own at the next launch)
-- `-R` — discard the agent's saved changes to the workspace
-- `-G` — rebuild and restart the credential gateway (route changes
-  apply on their own at the next launch)
-- `-W` — read-only web: GET/HEAD to any public HTTPS site (decrypted
+- `--web` — read-only web: GET/HEAD to any public HTTPS site (decrypted
   and filtered; small amounts of data can still leave in URLs)
-- `-b` — (re-)build the sandbox container and exit
-- `-c` — run with Claude Code · `-o` — opencode · `-p` — pi
-- `-s` — run a bash shell in the sandbox
-- `-r` — run a bash shell **as root** in the sandbox
-- `-t` / `-T` — run inside tmux / do not (default: tmux, prefix `C-a`)
+- `--subscription` — subscription mode: Claude Code uses your own
+  claude.ai login (Pro/Max) instead of the gateway; the agent can read
+  that login. Needs the default ephemeral home. `claude_subscription=true`
+  in the config makes it the default for Claude Code launches
+- `--gateway` — use the gateway for Claude Code (overrides
+  `claude_subscription`)
+- `--build` — (re-)build the sandbox container and exit
+- `--claude` — run with Claude Code · `--opencode` — opencode · `--pi` — pi
+- `--shell` — run a bash shell in the sandbox
+- `--root` — run a bash shell **as root** in the sandbox
+- `--tmux` / `--no-tmux` — run inside tmux / do not (default: tmux,
+  prefix `C-a`)
 
-Anything after `--` is passed to the agent. With no option, the
+Options with a value also take the `--name=NAME` form.
+
+What goes to the agent:
+
+- short options (`-c`, `-x`) given before the workspace;
+- everything after the workspace;
+- everything after `--` (use it when there is no workspace argument).
+
+An agent option that takes a value (`--model opus`, `-m opus`) must come
+after the workspace or `--`, or its value would be taken as the
+workspace. An unknown long option before the workspace is an error, so
+a mistyped option isn't passed on silently. With no agent option, the
 `default_agent` from the config runs (default: claude).
 
 Examples:
 
 ```sh
-agent                          # claude in the current directory
-agent -p ~/dev/proj            # pi in ~/dev/proj
-agent -s -E -n mybox           # bash in the persistent home of sandbox mybox
-agent -H ~/work/home -n mybox  # home at ~/work/home (overrides still from home-overrides/mybox)
-agent -O ~/drop -W -o          # opencode with read-only web, output to ~/drop
-agent -c -- --model opus       # claude with extra options
-agent -- -h                    # just see the agent's own help
+agent                                  # claude in the current directory
+agent --claude -c ~/Projects/proj      # claude --continue in ~/Projects/proj
+agent --pi ~/dev/proj                  # pi in ~/dev/proj
+agent --shell --persistent --name mybox  # bash in the persistent home of sandbox mybox
+agent --home ~/work/home --name mybox  # home at ~/work/home (overrides still from home-overrides/mybox)
+agent --output ~/drop --web --opencode # opencode with read-only web, output to ~/drop
+agent --claude . --model opus          # claude in the current directory with extra options
+agent --claude -- --model opus         # the same
+agent -h                               # just see the agent's own help
 ```
 
 ## Configuration
@@ -175,7 +199,7 @@ never overwritten.
 # --- basics -----------------------------------------------------------
 # default_agent=claude           # claude | opencode | pi | bash
 # use_tmux=true
-# ephemeral_home=true            # false: persistent homes (-E does it per launch)
+# ephemeral_home=true            # false: persistent homes (--persistent does it per launch)
 # ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencode/db)
 #                                # home subpaths that persist across launches
 # AGENT_CONTAINER_BASE=archlinux # archlinux | debian
@@ -216,7 +240,7 @@ gateway_routes=(
 #                    URLs up to egress_max_url chars, common headers only.
 #                    git clone over HTTPS needs POST, so use egress_allow
 #                    or a gateway route for it.
-# -W gives one sandbox the readonly rules for every public HTTPS site.
+# --web gives one sandbox the readonly rules for every public HTTPS site.
 egress_allow=( )          # e.g. .github.com .githubusercontent.com
 egress_readonly=( )       # e.g. registry.npmjs.org pypi.org
 # egress_max_url=2048     # 256..16384
@@ -260,7 +284,7 @@ and keeps the keys out of the sandbox.
 - `~/.config/agent-sandbox/Containerfile` — the sandbox image
   definition (archlinux or debian base, pre-installed with podman,
   claude-code, pi, opencode, git/vim/tmux/toolchains, user `node`,
-  workdir `/workspace`). `-C` regenerates it from the template.
+  workdir `/workspace`). `--update-containerfile` regenerates it from the template.
 
 ### Plugins and extensions
 
@@ -318,12 +342,12 @@ list itself must include it.
 | `~/.config/agent-sandbox/secrets.json` | credentials for the `file` backend |
 | `~/.config/containers/systemd/agent-sandbox-*` | generated quadlets (squid, gateway, networks) |
 | `~/.local/state/agent-sandbox/` | generated state: images, config, CAs |
-| `~/.local/share/agent-sandbox/homes/<name>` | persistent sandbox homes (`-E` / `ephemeral_home=false`); `ephemeral.*` are per-launch homes |
-| `~/.local/share/agent-sandbox/keep/<home key>/` | persisted home subpaths for ephemeral homes (`ephemeral_home_persist`); one `<hash>-<path>` directory per entry, surfaced in the home as a symlink. With `-E` the home itself persists, so this is unused |
+| `~/.local/share/agent-sandbox/homes/<name>` | persistent sandbox homes (`--persistent` / `ephemeral_home=false`); `ephemeral.*` are per-launch homes |
+| `~/.local/share/agent-sandbox/keep/<home key>/` | persisted home subpaths for ephemeral homes (`ephemeral_home_persist`); one `<hash>-<path>` directory per entry, surfaced in the home as a symlink. With `--persistent` the home itself persists, so this is unused |
 | `~/.local/share/agent-sandbox/workspaces/<key>/` | workspace overlay upper/work |
 | `~/.local/share/agent-sandbox/output/<key>` | default output directories |
 
-(`home key` = the `-n NAME` when given, else the workspace key — the same
+(`home key` = the `--name NAME` when given, else the workspace key — the same
 key as the persistent home.)
 
 ## Networking
@@ -336,7 +360,7 @@ connect`) and detached when it ends; the network is then removed.
 | | pool | at once |
 |---|---|---|
 | normal sandboxes | `192.0.2.0/24`, `203.0.113.0/24` | 64 |
-| `-W` sandboxes | `198.51.100.0/24` | 32 |
+| `--web` sandboxes | `198.51.100.0/24` | 32 |
 
 In a network with base address B: B+1 is the bridge, B+2 squid, B+3 the
 gateway, B+4 the sandbox. The pools are documentation ranges, which no
@@ -359,9 +383,9 @@ launch. Networks are labelled `agent-sandbox.launch`:
 
 - A sandbox killed with SIGKILL may leave its `homes/ephemeral.*`
   directory behind; it is safe to remove.
-- Up to 64 concurrent sandboxes plus 32 concurrent `-W` sandboxes (one
+- Up to 64 concurrent sandboxes plus 32 concurrent `--web` sandboxes (one
   launch network each; see Networking).
-- Sandboxes sharing a name (`-n NAME`) can't run at once while they keep
+- Sandboxes sharing a name (`--name NAME`) can't run at once while they keep
   state (`ephemeral_home_persist`): the second launch is refused, since
   both would write the same `keep/` directory.
 - Two sandboxes can't use the same workspace at once (flock on the

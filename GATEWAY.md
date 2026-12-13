@@ -124,7 +124,7 @@ missing, the gateway is not considered up and agent launches wait up to
 
 - The gateway rebuilds and restarts automatically when anything it is
   built from changes (routes, backend, AppRole files, CAs): a checksum of
-  the generated files is compared at every agent launch. `-G` forces a
+  the generated files is compared at every agent launch. `--update-gateway` forces a
   full rebuild and restart.
 - Logs: `journalctl --user -u agent-sandbox-gateway`
 - Generated state (image, config, Caddyfile template):

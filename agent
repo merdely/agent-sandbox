@@ -26,18 +26,19 @@ fi
 #   egress_readonly  HTTPS decrypted by squid (with a CA only the sandboxes
 #                    trust), GET and HEAD only, no request bodies, short URLs,
 #                    only common request headers
-#   -W sandboxes     the egress_readonly rules for every public HTTPS site
-#   -A sandboxes     also a direct tunnel to subscription_hosts (Claude
+#   --web sandboxes  the egress_readonly rules for every public HTTPS site
+#   --subscription sandboxes
+#                    also a direct tunnel to subscription_hosts (Claude
 #                    Code's own claude.ai login, refresh and API)
 #
 # Sandbox networks: every launch gets its own internal /29, shared only
 # with squid and the gateway, so sandboxes can't reach each other. Each
 # kind of launch draws from its own pool, which is how squid tells them
 # apart (documentation ranges, so no DNS answer ever points into them):
-#   normal  192.0.2.0/24, 203.0.113.0/25   (48 at once)
-#   -A      203.0.113.128/25               (16)
-#   -W      198.51.100.0/25                (16)
-#   -A -W   198.51.100.128/25              (16)
+#   normal                192.0.2.0/24, 203.0.113.0/25   (48 at once)
+#   --subscription        203.0.113.128/25               (16)
+#   --web                 198.51.100.0/25                (16)
+#   --subscription --web  198.51.100.128/25              (16)
 # In a network with base address B: B+1 the bridge, B+2 squid, B+3 the
 # gateway, B+4 the sandbox.
 
@@ -151,19 +152,19 @@ acl step1 at_step SslBump1
 http_access deny !agent_src
 
 # Tunnels: HTTPS only, never to IP addresses. Private addresses are refused
-# for -W sandboxes; that check needs a DNS lookup, so it comes after
+# for --web sandboxes; that check needs a DNS lookup, so it comes after
 # web_src, and other sandboxes' requests never cause one.
 http_access deny CONNECT !https_port
 http_access deny CONNECT to_ip_literal
 http_access allow CONNECT full_dst
 http_access allow CONNECT ro_dst
-# -A sandboxes: Claude Code's own login and API (subscription_hosts)
+# --subscription sandboxes: Claude Code's own login and API (subscription_hosts)
 http_access allow CONNECT sub_src sub_dst
 http_access deny CONNECT web_src to_private
 http_access allow CONNECT web_src
 http_access deny CONNECT
 
-# Requests inside decrypted tunnels (egress_readonly and -W): read only.
+# Requests inside decrypted tunnels (egress_readonly and --web): read only.
 # Plain-HTTP proxying is refused.
 http_access deny !decrypted
 http_access deny !read_methods
@@ -174,9 +175,9 @@ http_access allow ro_dst
 http_access allow web_src
 http_access deny all
 
-# Look at the TLS hello, pass egress_allow (and, for -A sandboxes only,
+# Look at the TLS hello, pass egress_allow (and, for --subscription sandboxes only,
 # subscription_hosts) through untouched, decrypt the rest (everything that
-# got this far is egress_readonly or -W)
+# got this far is egress_readonly or --web)
 ssl_bump peek step1
 ssl_bump splice full_sni
 ssl_bump splice sub_src sub_sni
@@ -344,7 +345,7 @@ sweep_launch_networks() {
   done < <(podman network ls -q --filter "label=$progname.launch" 2>/dev/null)
 }
 
-# Create launch network $1 in a free /29 of the pool (-W or normal). Sets
+# Create launch network $1 in a free /29 of the pool (--web or normal). Sets
 # launch_squid_ip, launch_gateway_ip and launch_ip. podman refuses a subnet
 # that overlaps another network, which also settles races between
 # launches: on refusal, try the next one.
@@ -495,7 +496,7 @@ EOF
   sed -Ei 's/^ {8}//' "$HOME"/.config/"$progname"/Containerfile
 }
 
-# Container build function to be called with -b or if the container does not exist
+# Container build function to be called with --build or if the container does not exist
 build_container() {
   builddir=$(mktemp -d) || return 1
   trap 'rm -Rf -- "$builddir"' EXIT
@@ -521,7 +522,7 @@ use_tmux=true
 # The sandbox home is ephemeral by default: a fresh directory seeded from
 # the home template on every launch, deleted on exit, so nothing the agent
 # plants in its own home (dotfile hooks, saved state) survives a session.
-# -E or ephemeral_home=false uses the persistent homes instead
+# --persistent or ephemeral_home=false uses the persistent homes instead
 # (~/.local/share/$progname/homes/...), and per-name template overrides in
 # ~/.config/$progname/home-overrides/NAME are layered over the global skel.
 ephemeral_home=true
@@ -540,7 +541,7 @@ ephemeral_home=true
 # Trade-off: whatever persists can carry what the agent planted into later
 # sessions - e.g. .pi/agent would keep pi's logins and installed packages,
 # but also its settings and extensions, which pi runs at start. () keeps
-# nothing. Ignored with -E, where the home itself persists.
+# nothing. Ignored with --persistent, where the home itself persists.
 ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencode/db)
 : "${AGENT_CONTAINER_BASE:=archlinux}"
 
@@ -580,20 +581,21 @@ gateway_routes=()
 #                    no request bodies, URLs up to egress_max_url characters
 #                    and only common request headers. git clone over HTTPS
 #                    needs POST, so use egress_allow or a gateway route for it.
-# With -W, a sandbox gets the egress_readonly rules for every public site.
+# With --web, a sandbox gets the egress_readonly rules for every public site.
 egress_allow=()
 egress_readonly=()
 egress_max_url=2048
 
-# Subscription mode (-A): Claude Code logs in with your claude.ai account
-# (Pro/Max) instead of going through the gateway. Its login then lives
-# inside that sandbox, where the agent can read it. -A sandboxes get a
-# direct tunnel to these hosts (login, token refresh, API); no other
-# sandbox does.
+# Subscription mode (--subscription): Claude Code logs in with your
+# claude.ai account (Pro/Max) instead of going through the gateway. Its
+# login then lives inside that sandbox, where the agent can read it.
+# --subscription sandboxes get a direct tunnel to these hosts (login,
+# token refresh, API); no other sandbox does.
 subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
-# true: Claude Code launches (agent -c, or default_agent=claude) use
-# subscription mode as if -A were given; -a uses the gateway instead.
-# Shells (-s, -r), pi and opencode are not affected.
+# true: Claude Code launches (agent --claude, or default_agent=claude) use
+# subscription mode as if --subscription were given; --gateway uses the
+# gateway instead.
+# Shells (--shell, --root), pi and opencode are not affected.
 claude_subscription=false
 
 # Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
@@ -631,7 +633,7 @@ state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/$progname
 vm_config_dir=$state_dir/vm-config               # mounted at /opt/sandbox-config
 claude_managed_dir=$state_dir/claude-managed     # mounted at /etc/claude-code
 claude_sub_dir=$state_dir/claude-managed-subscription  # the same, for -A
-# Claude Code's login for -A, kept between launches (only this file)
+# Claude Code's login for --subscription, kept between launches (only this file)
 claude_login_file=$HOME/.local/share/$progname/claude-login/credentials.json
 gateway_dir=$state_dir/gateway                   # gateway image and config
 squid_dir=$state_dir/squid                       # squid image, config and CA
@@ -1019,7 +1021,7 @@ EOF
   }
 }
 EOF
-    echo "Created $f (Claude Code's managed settings for -A, subscription mode)" >&2
+    echo "Created $f (Claude Code's managed settings for --subscription, subscription mode)" >&2
   fi
 
   f=$agents_dir/opencode.json
@@ -1540,7 +1542,7 @@ ensure_gateway() {
   # Regenerate everything the gateway is built and configured from (cheap),
   # then act only if it differs from what the running gateway was started
   # with. So any config change (routes, backend, CAs, AppRole files) takes
-  # effect at the next launch, without -G.
+  # effect at the next launch, without --update-gateway.
   update_gateway_files
   update_gateway_quadlet
   sum=$( { find "$gateway_dir"/etc "$gateway_dir"/build -type f ! -name .agent-image -print0 |
@@ -1590,7 +1592,7 @@ write_default_config() {
 
 # default_agent=claude                 # claude | opencode | pi | bash
 # use_tmux=true
-# ephemeral_home=true                  # false: persistent homes (-E does it per launch)
+# ephemeral_home=true                  # false: persistent homes (--persistent does it per launch)
 # home subpaths kept across ephemeral launches (default: the agents' sessions);
 # whatever is kept can carry agent-planted code into later sessions
 # ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencode/db)
@@ -1613,7 +1615,7 @@ gateway_routes=(
 # Internet access (HTTPS only). host.example or .example (with subdomains)
 #   egress_allow:    full access, not inspected
 #   egress_readonly: downloads only (GET/HEAD, decrypted and filtered)
-# -W gives one sandbox read-only access to every public site.
+# --web gives one sandbox read-only access to every public site.
 egress_allow=(
   # .github.com .githubusercontent.com
 )
@@ -1622,9 +1624,9 @@ egress_readonly=(
   # index.crates.io static.crates.io static.rust-lang.org proxy.golang.org
 )
 
-# -A (subscription mode): hosts Claude Code's own claude.ai login needs
+# --subscription (subscription mode): hosts Claude Code's own login needs
 # subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
-# claude_subscription=false            # true: Claude Code launches use -A (-a: gateway)
+# claude_subscription=false            # true: Claude launches use --subscription (--gateway: gateway)
 
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
@@ -1661,38 +1663,45 @@ if [[ "$ephemeral_home" != true && "$ephemeral_home" != false ]]; then
 fi
 
 usage() {
-  echo "usage: ${0##*/} [Options] [workspace] [-- agent_options]"
+  echo "usage: ${0##*/} [Options] [agent_short_options] [workspace] [agent_options]"
   echo
-  echo "Options:"
-  echo "  -h      : this help text"
-  echo "  -n NAME : Name the sandbox; persistent homes are then shared per"
-  echo "            name at ~/.local/share/$progname/homes/NAME, and the"
-  echo "            home template is ~/.config/$progname/home-overrides/NAME"
-  echo "            layered over the global skel"
-  echo "  -H HOME : Use this HOME directory for the sandbox (default: an"
-  echo "            ephemeral home seeded from the template on every launch)"
-  echo "  -E      : Use the persistent home for this launch"
-  echo "  -O DIR  : Directory to save output (default: $output_dir/WS_KEY)"
-  echo "  -C      : (re-)install ~/.config/$progname/Containerfile from template"
-  echo "  -N      : (re-)install network definition files from template"
-  echo "  -Q      : rebuild and restart squid (egress changes apply on their own)"
-  echo "  -R      : discard agent's saved changes to workspace"
-  echo "  -G      : rebuild and restart the credential gateway (config changes apply on their own)"
-  echo "  -W      : read-only web: GET/HEAD to any public HTTPS site (decrypted and"
-  echo "            filtered; small amounts of data can still leave in URLs)"
-  echo "  -A      : subscription mode: Claude Code uses your own claude.ai login"
-  echo "            (Pro/Max) instead of the gateway; the agent can read that login."
-  echo "            Needs the default ephemeral home. claude_subscription=true in"
-  echo "            the config makes it the default for Claude Code launches"
-  echo "  -a      : use the gateway for Claude Code (overrides claude_subscription)"
-  echo "  -b      : (re-)build the container"
-  echo "  -c      : run with claude"
-  echo "  -o      : run with opencode"
-  echo "  -p      : run with pi"
-  echo "  -s      : run bash shell in sandbox"
-  echo "  -r      : run bash shell as root in sandbox"
-  echo "  -t      : run inside tmux"
-  echo "  -T      : do not run inside tmux"
+  echo "Options (long only; short options are passed to the agent):"
+  echo "  --help              : this help text"
+  echo "  --name NAME         : Name the sandbox; persistent homes are then shared per"
+  echo "                        name at ~/.local/share/$progname/homes/NAME, and the"
+  echo "                        home template is ~/.config/$progname/home-overrides/NAME"
+  echo "                        layered over the global skel"
+  echo "  --home HOME         : Use this HOME directory for the sandbox (default: an"
+  echo "                        ephemeral home seeded from the template on every launch)"
+  echo "  --persistent        : Use the persistent home for this launch"
+  echo "  --output DIR        : Directory to save output (default: $output_dir/WS_KEY)"
+  echo "  --update-containerfile"
+  echo "                      : (re-)install ~/.config/$progname/Containerfile from template"
+  echo "  --update-network    : (re-)install network definition files from template"
+  echo "  --update-squid      : rebuild and restart squid (egress changes apply on their own)"
+  echo "  --update-gateway    : rebuild and restart the credential gateway (config changes"
+  echo "                        apply on their own)"
+  echo "  --reset             : discard agent's saved changes to workspace"
+  echo "  --web               : read-only web: GET/HEAD to any public HTTPS site (decrypted"
+  echo "                        and filtered; small amounts of data can still leave in URLs)"
+  echo "  --subscription      : subscription mode: Claude Code uses your own claude.ai login"
+  echo "                        (Pro/Max) instead of the gateway; the agent can read that"
+  echo "                        login. Needs the default ephemeral home. claude_subscription=true"
+  echo "                        in the config makes it the default for Claude Code launches"
+  echo "  --gateway           : use the gateway for Claude Code (overrides claude_subscription)"
+  echo "  --build             : (re-)build the container"
+  echo "  --claude            : run with claude"
+  echo "  --opencode          : run with opencode"
+  echo "  --pi                : run with pi"
+  echo "  --shell             : run bash shell in sandbox"
+  echo "  --root              : run bash shell as root in sandbox"
+  echo "  --tmux              : run inside tmux"
+  echo "  --no-tmux           : do not run inside tmux"
+  echo
+  echo "Short options (-x) before the workspace go to the agent. The first other"
+  echo "argument is the workspace; it and everything after it, or after --, go to"
+  echo "the agent. Give agent options that take a value after the workspace or --."
+  echo
   echo "Default Agent: $default_agent"
   echo "Use tmux: $use_tmux"
   exit "${1:-0}"
@@ -1711,57 +1720,88 @@ podman_args=()
 name_given=false
 output_dir=~/.local/share/"$progname"/output
 output_dir_set=false
-# shellcheck disable=2034
-while getopts ":hn:H:O:CNQRGEWAabcopsrtT" opt; do
-  case $opt in
-    n) sandbox_name=$OPTARG ; name_given=true ;;
-    H) sandbox_home=$OPTARG ;;
-    O) output_dir=$OPTARG ; output_dir_set=true ;;
-    C) echo "Updating ~/.config/$progname/Containerfile from template"
-       if [[ -e "$HOME"/.config/"$progname"/Containerfile ]]; then
-         cp -p "$HOME"/.config/"$progname"/Containerfile "$HOME"/.config/"$progname"/Containerfile."$(date +"%Y%m%d-%H%M%S")"
-       fi
-       update_containerfile
-       exit ;;
-    N) echo "Updating container network defintion files from template"
-       if [[ -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
-         cp -p "$HOME"/.config/containers/systemd/"$progname"-egress.network \
-           "$HOME"/.config/containers/systemd/"$progname"-egress.network."$(date +"%Y%m%d-%H%M%S")"
-       fi
-       force_update=true
-       update_network_defs
-       update_service_files
-       systemctl --user restart "$progname"-egress-network.service
-       exit ;;
-    Q) squid_update=true ;;
-    R) reset_overlay=true ;;
-    G) gateway_update=true ;;
-    W) web_readonly=true ;;
-    A) subscription=true ;;
-    a) gateway_forced=true ;;
-    b) build_only=true ;;
-    c) agent=claude ;;
-    o) agent=opencode ;;
-    p) agent=pi ;;
-    s) agent=bash ;;
-    r) agent=bash ; podman_args+=(-u root) ;;
-    t) use_tmux=true ;;
-    T) use_tmux=false ;;
-    E) ephemeral_home=false ;;
-    h) usage ;;
-    :) echo "-$OPTARG requires an argument" ; exit 1 ;;
-    \?) echo "Unknown option: -$OPTARG" ; exit 1 ;;
-  esac
-done
-# getopts consumes a leading "--"; if it did, everything left is agent options
-dashdash=0
-(( OPTIND > 1 )) && [[ "${*:OPTIND-1:1}" == -- ]] && dashdash=1
-shift $(( OPTIND - 1 ))
+update_containerfile_only=false
+update_network_only=false
+workspace_arg=
+workspace_given=false
+agent_args=()
 
-# Subscription mode: -A, or claude_subscription=true for Claude Code
-# launches unless -a asks for the gateway
+# Value of a long option: --opt=VALUE or --opt VALUE. Sets optval and
+# optshift (how many arguments it used).
+long_value() {
+  local opt=$1; shift
+  if [[ "$opt" == *=* ]]; then
+    optval=${opt#*=} optshift=1
+  elif (( $# > 0 )); then
+    optval=$1 optshift=2
+  else
+    echo "Error: ${opt%%=*} requires an argument" >&2; exit 1
+  fi
+}
+
+while (( $# > 0 )); do
+  optshift=1
+  case $1 in
+    --)                 shift; agent_args+=("$@"); break ;;
+    --help)             usage ;;
+    --name|--name=*)    long_value "$@"; sandbox_name=$optval; name_given=true ;;
+    --home|--home=*)    long_value "$@"; sandbox_home=$optval ;;
+    --output|--output=*) long_value "$@"; output_dir=$optval; output_dir_set=true ;;
+    --persistent)       ephemeral_home=false ;;
+    --update-containerfile) update_containerfile_only=true ;;
+    --update-network)   update_network_only=true ;;
+    --update-squid)     squid_update=true ;;
+    --update-gateway)   gateway_update=true ;;
+    --reset)            reset_overlay=true ;;
+    --web)              web_readonly=true ;;
+    --subscription)     subscription=true ;;
+    --gateway)          gateway_forced=true ;;
+    --build)            build_only=true ;;
+    --claude)           agent=claude ;;
+    --opencode)         agent=opencode ;;
+    --pi)               agent=pi ;;
+    --shell)            agent=bash ;;
+    --root)             agent=bash; podman_args+=(-u root) ;;
+    --tmux)             use_tmux=true ;;
+    --no-tmux)          use_tmux=false ;;
+    --?*)               echo "Error: Unknown option: ${1%%=*} (agent long options go after the workspace or --)" >&2
+                        exit 1 ;;
+    -?*)                agent_args+=("$1") ;;     # short options go to the agent
+    *)                  # the workspace; everything after it goes to the agent
+                        workspace_arg=$1; workspace_given=true
+                        shift; [[ "${1-}" == -- ]] && shift
+                        agent_args+=("$@"); break ;;
+  esac
+  shift "$optshift"
+done
+set -- "${agent_args[@]}"
+
+if $update_containerfile_only; then
+  echo "Updating ~/.config/$progname/Containerfile from template"
+  if [[ -e "$HOME"/.config/"$progname"/Containerfile ]]; then
+    cp -p "$HOME"/.config/"$progname"/Containerfile "$HOME"/.config/"$progname"/Containerfile."$(date +"%Y%m%d-%H%M%S")"
+  fi
+  update_containerfile
+  exit
+fi
+
+if $update_network_only; then
+  echo "Updating container network defintion files from template"
+  if [[ -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
+    cp -p "$HOME"/.config/containers/systemd/"$progname"-egress.network \
+      "$HOME"/.config/containers/systemd/"$progname"-egress.network."$(date +"%Y%m%d-%H%M%S")"
+  fi
+  force_update=true
+  update_network_defs
+  update_service_files
+  systemctl --user restart "$progname"-egress-network.service
+  exit
+fi
+
+# Subscription mode: --subscription, or claude_subscription=true for Claude Code
+# launches unless --gateway asks for the gateway
 if $subscription && $gateway_forced; then
-  echo "Error: -A and -a contradict each other" >&2
+  echo "Error: --subscription and --gateway contradict each other" >&2
   exit 1
 fi
 if $claude_subscription && [[ "$agent" == claude ]] && ! $gateway_forced; then
@@ -1779,13 +1819,13 @@ if [[ "$sandbox_name" == ephemeral.* ]]; then
   exit 1
 fi
 
-# Build the container and exit with -b
+# Build the container and exit with --build
 if $build_only; then
   build_container
   exit
 fi
 
-# Rebuild and restart squid with -Q
+# Rebuild and restart squid with --update-squid
 if $squid_update; then
   update_network_defs
   ensure_squid force
@@ -1793,7 +1833,7 @@ if $squid_update; then
   exit
 fi
 
-# Regenerate and restart the credential gateway with -G
+# Regenerate and restart the credential gateway with --update-gateway
 if $gateway_update; then
   mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
   update_network_defs
@@ -1805,11 +1845,9 @@ fi
 # Set up workspace directory (create if necessary)
 workspace=$PWD
 create_workspace=false
-if (( ! dashdash && $# > 0 )); then
-  workspace=$(realpath -m -- "$1") || exit 1
+if $workspace_given; then
+  workspace=$(realpath -m -- "$workspace_arg") || exit 1
   [[ ! -d "$workspace" ]] && create_workspace=true
-  shift
-  [[ "$1" == -- ]] && shift
 fi
 workspace=$(realpath -m -- "$workspace") || exit 1
 
@@ -1859,7 +1897,7 @@ ws_key=$(printf '%s' "$workspace" | sha256sum | cut -c1-16)-${workspace##*/}
 ws_key=${ws_key//[^A-Za-z0-9._-]/_}
 
 # Key for per-sandbox persistent state (home, home-overrides, kept
-# subpaths): the sandbox name when -n is given, else the workspace key
+# subpaths): the sandbox name when --name is given, else the workspace key
 # (the same key the persistent home uses). Without this, every no-name
 # sandbox would share one keep/ and override dir.
 if $name_given; then
@@ -1903,8 +1941,8 @@ skels_dir=
 launch_net=
 container_started=false
 
-# -A: keep Claude Code's login (only that file) for the next -A launch. The
-# sandbox has stopped by now, but it wrote the home, so the file is checked
+# --subscription: keep Claude Code's login (only that file) for the next
+# --subscription launch. The sandbox has stopped by now, but it wrote the home, so the file is checked
 # before it is trusted: a regular file at exactly that path (no symlinks
 # leading elsewhere on this machine), small, and shaped like a login.
 save_claude_login() {
@@ -1935,7 +1973,7 @@ save_claude_login() {
   mkdir -p -- "$dir" && chmod 700 -- "$dir" || return 0
   tmp=$(mktemp -- "$dir/.credentials.XXXXXX") || return 0
   if cat -- "$f" > "$tmp" && chmod 600 -- "$tmp" && mv -f -- "$tmp" "$claude_login_file"; then
-    echo "Kept Claude Code's login for the next -A launch" >&2
+    echo "Kept Claude Code's login for the next --subscription launch" >&2
   else
     rm -f -- "$tmp"
     echo "Warning: could not keep Claude Code's login" >&2
@@ -1959,19 +1997,19 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# -A keeps only Claude Code's login between launches; a persistent home
-# would keep it where launches without -A can read it too
+# --subscription keeps only Claude Code's login between launches; a persistent home
+# would keep it where launches without --subscription can read it too
 if $subscription && { [[ -n "$sandbox_home" ]] || ! $ephemeral_home; }; then
-  echo "Error: subscription mode (-A or claude_subscription=true) needs the default ephemeral home (not -E, -H or ephemeral_home=false)" >&2
-  $claude_subscription && echo "       Add -a to use the gateway for this launch instead" >&2
+  echo "Error: subscription mode (--subscription or claude_subscription=true) needs the default ephemeral home (not --persistent, --home or ephemeral_home=false)" >&2
+  $claude_subscription && echo "       Add --gateway to use the gateway for this launch instead" >&2
   exit 1
 fi
 
 # Sandbox home
-# -n NAME names the home (persistent homes are shared per name)
-# -H uses the given directory
+# --name NAME names the home (persistent homes are shared per name)
+# --home uses the given directory
 # Default: an ephemeral home - fresh from the template on every launch,
-# deleted on exit (ephemeral_home=false or -E: the persistent homes)
+# deleted on exit (ephemeral_home=false or --persistent: the persistent homes)
 if [[ -z "$sandbox_home" ]]; then
   if $ephemeral_home; then
     mkdir -p -- "$HOME/.local/share/$progname/homes" || exit 1
@@ -2059,7 +2097,7 @@ mkdir -p -- "$sandbox_home" || exit 1
 # Home template: the global skel, plus this sandbox's overrides in
 # home-overrides/<home key> (which win). init.sh copies it into the home
 # at every launch without overwriting existing files: a fresh ephemeral
-# home gets all of it, a persistent home (-E, -H) only what is missing,
+# home gets all of it, a persistent home (--persistent, --home) only what is missing,
 # and persisted subpaths (ephemeral_home_persist) keep their own contents.
 skels_dir=$HOME/.config/$progname/skel
 overrides_dir=$HOME/.config/$progname/home-overrides
@@ -2139,13 +2177,13 @@ needs_dotfile .tmux.conf && sed -E 's/^ {2}//' << 'EOF' | install_dotfile .tmux.
   bind C-a send-prefix
 EOF
 
-# -A: put the kept login into the fresh home
+# --subscription: put the kept login into the fresh home
 if $subscription; then
   mkdir -p -- "$sandbox_home/.claude" || exit 1
   if [[ -s "$claude_login_file" ]]; then
     install -m 600 -- "$claude_login_file" "$sandbox_home/.claude/.credentials.json" || exit 1
   else
-    echo "Subscription mode: no kept login yet; run /login in Claude Code once (it is kept for later -A launches)" >&2
+    echo "Subscription mode: no kept login yet; run /login in Claude Code once (it is kept for later --subscription launches)" >&2
   fi
   [[ "$agent" != claude && "$agent" != bash ]] && echo "Note: -A only changes Claude Code; $agent still uses the gateway" >&2
   echo "Subscription mode: Claude Code's claude.ai login is inside this sandbox, readable by the agent" >&2
@@ -2170,7 +2208,7 @@ done
 git_env_args
 sandbox_env_args
 
-# This launch's own network, shared only with squid and the gateway (-W:
+# This launch's own network, shared only with squid and the gateway (--web:
 # from the pool squid gives read-only web access)
 sweep_launch_networks
 launch_net=$progname-net-$sandbox_name
@@ -2251,7 +2289,7 @@ normalize_home_rel() {
 # the top-level /opt/persist-p<i> (i = position in SANDBOX_PERSIST_LIST,
 # this launch only) - nested mounts inside the home don't work in the krun
 # setup; init.sh turns the home path into a symlink to the mount.
-# Nothing to persist when the home itself is persistent (-E).
+# Nothing to persist when the home itself is persistent (--persistent).
 persist_opts=()
 persist_list=
 exec {keep_lock}</dev/null       # the keep dir's lock, when one is taken
@@ -2264,9 +2302,9 @@ if [[ -n "$ephemeral_home_dir" ]]; then
       exit 1
     fi
     [[ -n "$rel" ]] || continue
-    # The kept state is shared with launches without -A
+    # The kept state is shared with launches without --subscription
     if $subscription && [[ "$rel" == .claude || "$rel" == .claude/.credentials.json ]]; then
-      echo "Error: with -A, ephemeral_home_persist may not keep $rel: Claude Code's login would end up where launches without -A can read it" >&2
+      echo "Error: with --subscription, ephemeral_home_persist may not keep $rel: Claude Code's login would end up where launches without --subscription can read it" >&2
       exit 1
     fi
     if [[ "$rel" == *$'\n'* ]]; then
@@ -2287,8 +2325,8 @@ if [[ -n "$ephemeral_home_dir" ]]; then
     done
     $dup || persist_rels+=("$rel")
   done
-  # One launch at a time per keep dir. Without -n the workspace lock below
-  # already ensures that; sandboxes sharing a name (-n) in different
+  # One launch at a time per keep dir. Without --name the workspace lock below
+  # already ensures that; sandboxes sharing a name (--name) in different
   # workspaces would otherwise write the same state at once, and SQLite
   # (opencode) can't rely on file locks across two VMs.
   if (( ${#persist_rels[@]} )); then
@@ -2296,7 +2334,7 @@ if [[ -n "$ephemeral_home_dir" ]]; then
     exec {keep_lock}>"$keep_dir/.lock"
     if ! flock -n "$keep_lock"; then
       echo "Error: another sandbox named '${sandbox_name_base:-$sandbox_name}' is running and using its kept state ($keep_dir)" >&2
-      echo "       Use another -n NAME, or ephemeral_home_persist=() for this one" >&2
+      echo "       Use another --name NAME, or ephemeral_home_persist=() for this one" >&2
       exit 1
     fi
   fi
