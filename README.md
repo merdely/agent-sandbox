@@ -368,13 +368,17 @@ connect`) and detached when it ends; the network is then removed.
 
 | | pool | at once |
 |---|---|---|
-| normal sandboxes | `192.0.2.0/24`, `203.0.113.0/24` | 64 |
-| `--web` sandboxes | `198.51.100.0/24` | 32 |
+| normal sandboxes | `192.0.2.0/24`, `203.0.113.0/25` | 48 |
+| `--subscription` sandboxes | `203.0.113.128/25` | 16 |
+| `--web` sandboxes | `198.51.100.0/25` | 16 |
+| `--subscription --web` sandboxes | `198.51.100.128/25` | 16 |
 
 In a network with base address B: B+1 is the bridge, B+2 squid, B+3 the
 gateway, B+4 the sandbox. The pools are documentation ranges, which no
-DNS answer points into. squid gives read-only web access by source pool,
-and the gateway only answers addresses from the pools.
+DNS answer points into. squid tells the kinds of sandbox apart by source
+pool: read-only web access for the `--web` pools, the direct tunnel to
+`subscription_hosts` for the `--subscription` pools. The gateway only
+answers addresses from the pools.
 
 The sandbox reaches squid by address (`http_proxy`, set per launch) and
 the gateway by name: `sandbox-gateway` is mapped in the sandbox's
@@ -392,8 +396,9 @@ launch. Networks are labelled `agent-sandbox.launch`:
 
 - A sandbox killed with SIGKILL may leave its `homes/ephemeral.*`
   directory behind; it is safe to remove.
-- Up to 64 concurrent sandboxes plus 32 concurrent `--web` sandboxes (one
-  launch network each; see Networking).
+- Up to 48 concurrent normal sandboxes, plus 16 each of `--subscription`,
+  `--web` and `--subscription --web` sandboxes (one launch network each;
+  see Networking).
 - Sandboxes sharing a name (`--name NAME`) can't run at once while they keep
   state (`ephemeral_home_persist`): the second launch is refused, since
   both would write the same `keep/` directory.
