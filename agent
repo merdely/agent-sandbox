@@ -519,6 +519,8 @@ sandbox_home=
 agents=(claude opencode pi bash)
 default_agent=claude
 use_tmux=true
+# Continue the agent's most recent session in this workspace
+agent_continue=false
 # The sandbox home is ephemeral by default: a fresh directory seeded from
 # the home template on every launch, deleted on exit, so nothing the agent
 # plants in its own home (dotfile hooks, saved state) survives a session.
@@ -1592,6 +1594,7 @@ write_default_config() {
 
 # default_agent=claude                 # claude | opencode | pi | bash
 # use_tmux=true
+# agent_continue=false                 # true: continue the last session (--new skips it)
 # ephemeral_home=true                  # false: persistent homes (--persistent does it per launch)
 # home subpaths kept across ephemeral launches (default: the agents' sessions);
 # whatever is kept can carry agent-planted code into later sessions
@@ -1657,6 +1660,11 @@ if [[ "$claude_subscription" != true && "$claude_subscription" != false ]]; then
   claude_subscription=false
 fi
 
+if [[ "$agent_continue" != true && "$agent_continue" != false ]]; then
+  echo "Warning: agent_continue must be true or false - using false" >&2
+  agent_continue=false
+fi
+
 if [[ "$ephemeral_home" != true && "$ephemeral_home" != false ]]; then
   echo "Warning: ephemeral_home must be true or false - using true" >&2
   ephemeral_home=true
@@ -1697,6 +1705,7 @@ usage() {
   echo "  --root              : run bash shell as root in sandbox"
   echo "  --tmux              : run inside tmux"
   echo "  --no-tmux           : do not run inside tmux"
+  echo "  --new               : start a new session even with agent_continue=true"
   echo
   echo "Short options (-x) before the workspace go to the agent. The first other"
   echo "argument is the workspace; it and everything after it, or after --, go to"
@@ -1704,6 +1713,7 @@ usage() {
   echo
   echo "Default Agent: $default_agent"
   echo "Use tmux: $use_tmux"
+  echo "Continue last session: $agent_continue"
   exit "${1:-0}"
 }
 
@@ -1764,6 +1774,7 @@ while (( $# > 0 )); do
     --root)             agent=bash; podman_args+=(-u root) ;;
     --tmux)             use_tmux=true ;;
     --no-tmux)          use_tmux=false ;;
+    --new)              agent_continue=false ;;
     --?*)               echo "Error: Unknown option: ${1%%=*} (agent long options go after the workspace or --)" >&2
                         exit 1 ;;
     -?*)                agent_args+=("$1") ;;     # short options go to the agent
@@ -2189,7 +2200,28 @@ if $subscription; then
   echo "Subscription mode: Claude Code's claude.ai login is inside this sandbox, readable by the agent" >&2
 fi
 
-cmd=(bash -ic 'exec "$@"' bash "$agent" "$@")
+# agent_continue: add --continue, unless the agent options already pick a
+# session. Claude refuses --continue when there is nothing to continue, so
+# for it the sandbox checks for a session in /workspace first.
+continue_session=$agent_continue
+[[ "$agent" == bash ]] && continue_session=false
+for a in "$@"; do
+  case $a in
+    -c|--continue|-r|--resume|--resume=*|--session|--session=*|--session-id|--session-id=*| \
+    --fork|--fork=*|--fork-session|--from-pr|--from-pr=*|--teleport|--teleport=*|--no-session)
+      continue_session=false ;;
+    -s) [[ "$agent" == opencode ]] && continue_session=false ;;
+  esac
+done
+run_agent='exec "$@"'
+if $continue_session; then
+  case $agent in
+    claude) run_agent='c=(); compgen -G "$HOME/.claude/projects/-workspace/*.jsonl" >/dev/null && c=(--continue)
+exec "$1" "${c[@]}" "${@:2}"' ;;
+    *)      set -- --continue "$@" ;;
+  esac
+fi
+cmd=(bash -ic "$run_agent" bash "$agent" "$@")
 if [[ "$use_tmux" == true ]]; then
   cmd=(tmux new-session -s "$agent" -n "$agent" -- "${cmd[@]}")
 fi

@@ -157,6 +157,7 @@ Options are long only, so short options can go to the agent:
 - `--root` — run a bash shell **as root** in the sandbox
 - `--tmux` / `--no-tmux` — run inside tmux / do not (default: tmux,
   prefix `C-a`)
+- `--new` — start a new session even with `agent_continue=true`
 
 Options with a value also take the `--name=NAME` form.
 
@@ -171,6 +172,13 @@ after the workspace or `--`, or its value would be taken as the
 workspace. An unknown long option before the workspace is an error, so
 a mistyped option isn't passed on silently. With no agent option, the
 `default_agent` from the config runs (default: claude).
+
+With `agent_continue=true` in the config, claude, pi and opencode get
+`--continue` and pick up their most recent session in the workspace
+(the sessions are kept across ephemeral homes by
+`ephemeral_home_persist`). It isn't added when the agent options already
+choose a session (`-c`, `-r`, `--resume`, `--session`, ...), when
+`--new` is given, or for claude when the workspace has no session yet.
 
 Examples:
 
@@ -199,6 +207,7 @@ never overwritten.
 # --- basics -----------------------------------------------------------
 # default_agent=claude           # claude | opencode | pi | bash
 # use_tmux=true
+# agent_continue=false           # true: continue the last session (--new skips it)
 # ephemeral_home=true            # false: persistent homes (--persistent does it per launch)
 # ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencode/db)
 #                                # home subpaths that persist across launches
