@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+
+for arg in "$@"; do [[ "$arg" == "--" ]] && break; [[ "$arg" == "--help" ]] && { echo "usage: ${0##*/} [--force]" ; exit ; }; done
+force=false
+for arg in "$@"; do [[ "$arg" == "--" ]] && break; [[ "$arg" == "--force" ]] && force=true; done
+
+if ! "$force"; then
+  read -rp "Reset ALL Podman Networking [yN] "
+  [[ ! "$REPLY" =~ ^(y|Y|YES|Yes|YEs|yes)$ ]] && exit
+fi
+
+echo "Resetting Podman Networking"
+
+# Exit all sandboxes first
+systemctl --user stop agent-sandbox-gateway agent-sandbox-squid
+podman ps -a --filter network=agent-sandbox-egress   # should be empty
+pkill -u "$USER" -x aardvark-dns
+pkill -u "$USER" -f 'pasta.*rootless-netns'
+rd=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/containers/networks
+rm -rf "$rd/rootless-netns" "$rd/aardvark-dns"
+systemctl --user start agent-sandbox-squid agent-sandbox-gateway
+podman run --rm --network agent-sandbox-egress docker.io/library/alpine:latest nslookup quad9.net
+
+echo "Done."
