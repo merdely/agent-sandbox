@@ -152,6 +152,8 @@ Options are long only, so short options can go to the agent:
 - `--gateway` — use the gateway for Claude Code (overrides
   `claude_subscription`)
 - `--build` — (re-)build the sandbox container and exit
+- `--update-all` — run `--update-containerfile`, `--update-network`,
+  `--update-squid` and `--update-gateway`, then `--build`, and exit
 - `--claude` — run with Claude Code · `--opencode` — opencode · `--pi` — pi
 - `--shell` — run a bash shell in the sandbox
 - `--root` — run a bash shell **as root** in the sandbox

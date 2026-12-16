@@ -506,11 +506,13 @@ build_container() {
   fi
 
   cp "$HOME"/.config/"$progname"/Containerfile "$builddir"/
-  podman build --pull=always -t "$progname" "$builddir"
-  podman image prune -f > /dev/null
+  local rc=0
+  podman build --pull=always -t "$progname" "$builddir" || rc=$?
+  (( rc == 0 )) && podman image prune -f > /dev/null
 
   rm -Rf -- "$builddir"
   trap - EXIT
+  return "$rc"
 }
 
 progname="agent-sandbox"
@@ -1698,6 +1700,7 @@ usage() {
   echo "                        in the config makes it the default for Claude Code launches"
   echo "  --gateway           : use the gateway for Claude Code (overrides claude_subscription)"
   echo "  --build             : (re-)build the container"
+  echo "  --update-all        : all of the --update-* steps above, then --build"
   echo "  --claude            : run with claude"
   echo "  --opencode          : run with opencode"
   echo "  --pi                : run with pi"
@@ -1732,6 +1735,7 @@ output_dir=~/.local/share/"$progname"/output
 output_dir_set=false
 update_containerfile_only=false
 update_network_only=false
+update_all=false
 workspace_arg=
 workspace_given=false
 agent_args=()
@@ -1767,6 +1771,7 @@ while (( $# > 0 )); do
     --subscription)     subscription=true ;;
     --gateway)          gateway_forced=true ;;
     --build)            build_only=true ;;
+    --update-all)       update_all=true ;;
     --claude)           agent=claude ;;
     --opencode)         agent=opencode ;;
     --pi)               agent=pi ;;
@@ -1787,17 +1792,15 @@ while (( $# > 0 )); do
 done
 set -- "${agent_args[@]}"
 
-if $update_containerfile_only; then
-  echo "Updating ~/.config/$progname/Containerfile from template"
-  if [[ -e "$HOME"/.config/"$progname"/Containerfile ]]; then
-    cp -p "$HOME"/.config/"$progname"/Containerfile "$HOME"/.config/"$progname"/Containerfile."$(date +"%Y%m%d-%H%M%S")"
-  fi
+# --update-containerfile (update_containerfile keeps the old copy)
+reinstall_containerfile() {
+  echo "Updating ~/.config/$progname/Containerfile from template" >&2
   update_containerfile
-  exit
-fi
+}
 
-if $update_network_only; then
-  echo "Updating container network defintion files from template"
+# --update-network
+reinstall_network() {
+  echo "Updating container network definition files from template" >&2
   if [[ -e "$HOME"/.config/containers/systemd/"$progname"-egress.network ]]; then
     cp -p "$HOME"/.config/containers/systemd/"$progname"-egress.network \
       "$HOME"/.config/containers/systemd/"$progname"-egress.network."$(date +"%Y%m%d-%H%M%S")"
@@ -1806,6 +1809,15 @@ if $update_network_only; then
   update_network_defs
   update_service_files
   systemctl --user restart "$progname"-egress-network.service
+}
+
+if $update_containerfile_only; then
+  reinstall_containerfile
+  exit
+fi
+
+if $update_network_only; then
+  reinstall_network
   exit
 fi
 
@@ -1828,6 +1840,25 @@ fi
 if [[ "$sandbox_name" == ephemeral.* ]]; then
   echo "Error: Sandbox names starting with 'ephemeral.' are reserved" >&2
   exit 1
+fi
+
+# Everything above, then rebuild the container, with --update-all
+if $update_all; then
+  reinstall_containerfile
+  reinstall_network
+  echo "Rebuilding squid" >&2
+  ensure_squid force
+  if (( ${#gateway_routes[@]} > 0 )); then
+    echo "Rebuilding the credential gateway" >&2
+    mkdir -p -- "$HOME"/.config/containers/systemd || exit 1
+    ensure_gateway force
+  else
+    echo "Skipping the credential gateway: no gateway_routes configured" >&2
+  fi
+  echo "Rebuilding the $progname container" >&2
+  build_container || { echo "Error: could not build the $progname container" >&2; exit 1; }
+  echo "Update complete" >&2
+  exit
 fi
 
 # Build the container and exit with --build
