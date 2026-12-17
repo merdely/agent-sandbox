@@ -159,6 +159,12 @@ Options are long only, so short options can go to the agent:
 - `--root` — run a bash shell **as root** in the sandbox
 - `--tmux` / `--no-tmux` — run inside tmux / do not (default: tmux,
   without a prefix; see [Keys in tmux mode](#keys-in-tmux-mode))
+  With `--no-tmux`, the agent runs as a job of an interactive shell:
+  **Ctrl+Z** suspends it and leaves you at a shell prompt in the sandbox,
+  `fg` brings it back, and the sandbox still ends when the agent exits.
+  The agent is paused while you're in the shell (tmux mode's popup
+  shell keeps it running). Tested with Claude Code and pi; opencode is
+  untested.
 - `--new` — start a new session even with `agent_continue=true`
 
 Options with a value also take the `--name=NAME` form.

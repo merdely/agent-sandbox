@@ -1548,6 +1548,37 @@ unbind d
 unbind D
 unbind C-z
 TMUX_CONF_EOF
+
+  # No-tmux mode: bash --rcfile agent.rc -i -s AGENT [ARGS...]. The agent
+  # runs as a job of this interactive shell, so Ctrl+Z gives a shell in the
+  # sandbox and fg goes back. The shell exits with the agent's status as
+  # soon as the agent ends, so the sandbox still ends with the agent.
+  cat > "$vm_config_dir"/agent.rc <<'AGENT_RC_EOF'
+# shellcheck shell=bash
+# shellcheck disable=SC1090
+[[ -r ~/.bashrc ]] && . ~/.bashrc
+set -m
+# Claude refuses --continue without a session, so check for one first
+if [[ "${SANDBOX_CLAUDE_CONTINUE:-}" == 1 ]] &&
+   compgen -G "$HOME/.claude/projects/-workspace/*.jsonl" > /dev/null; then
+  set -- "$1" --continue "${@:2}"
+fi
+"$@"
+__agent_status=$?
+__agent_pid=$(jobs -p %1 2>/dev/null)
+[[ -z "$__agent_pid" ]] && exit "$__agent_status"
+__agent_hint() { echo "agent suspended — fg to return"; }
+__agent_hint
+# At every prompt: leave with the agent's status once it is gone (fg's
+# status is the agent's), and repeat the hint when it was suspended again
+__agent_prompt() {
+  local s=$?
+  kill -0 "$__agent_pid" 2>/dev/null || exit "$s"
+  (( s == 148 )) && [[ -n "$(jobs -s)" ]] && __agent_hint
+  return 0
+}
+PROMPT_COMMAND="__agent_prompt${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+AGENT_RC_EOF
 }
 
 # Set up (if needed) and start the gateway; $1=force regenerates everything
@@ -2264,17 +2295,23 @@ run_agent='exec "$@"'
 if $continue_session; then
   case $agent in
     claude) run_agent='c=(); compgen -G "$HOME/.claude/projects/-workspace/*.jsonl" >/dev/null && c=(--continue)
-exec "$1" "${c[@]}" "${@:2}"' ;;
+exec "$1" "${c[@]}" "${@:2}"'
+            # the same check, in agent.rc (no-tmux mode)
+            podman_args+=(-e SANDBOX_CLAUDE_CONTINUE=1) ;;
     *)      set -- --continue "$@" ;;
   esac
 fi
-cmd=(bash -ic "$run_agent" bash "$agent" "$@")
 if [[ "$use_tmux" == true ]]; then
+  cmd=(bash -ic "$run_agent" bash "$agent" "$@")
   # The generated config (vm-config/tmux.conf), unless the home template
   # brings its own .tmux.conf
   tmux_conf=(-f /opt/sandbox-config/tmux.conf)
   [[ -e "$skel_mount/.tmux.conf" || -L "$skel_mount/.tmux.conf" ]] && tmux_conf=()
   cmd=(tmux "${tmux_conf[@]}" new-session -s "$agent" -n "$agent" -- "${cmd[@]}")
+else
+  # The agent as a job of an interactive shell: Ctrl+Z gives a shell in
+  # the sandbox, fg goes back (vm-config/agent.rc)
+  cmd=(bash --rcfile /opt/sandbox-config/agent.rc -i -s "$agent" "$@")
 fi
 # Sandbox start-up (links pi's config), then the session
 cmd=(bash /opt/sandbox-config/init.sh "${cmd[@]}")
