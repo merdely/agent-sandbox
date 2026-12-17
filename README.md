@@ -158,7 +158,7 @@ Options are long only, so short options can go to the agent:
 - `--shell` — run a bash shell in the sandbox
 - `--root` — run a bash shell **as root** in the sandbox
 - `--tmux` / `--no-tmux` — run inside tmux / do not (default: tmux,
-  prefix `C-a`)
+  without a prefix; see [Keys in tmux mode](#keys-in-tmux-mode))
 - `--new` — start a new session even with `agent_continue=true`
 
 Options with a value also take the `--name=NAME` form.
@@ -195,6 +195,23 @@ agent --claude . --model opus          # claude in the current directory with ex
 agent --claude -- --model opus         # the same
 agent -h                               # just see the agent's own help
 ```
+
+### Keys in tmux mode
+
+The sandbox's tmux has no prefix key, so every key (`C-a`, `C-b`, ...)
+reaches the agent, and no status bar. It takes only three keys nothing
+else uses:
+
+| Key | Does |
+|---|---|
+| `C-F10` | copy mode: scroll back (the mouse wheel works too), select with `v`, copy with `y`, leave with `q` |
+| `C-F11` | toggle a popup shell in the sandbox; the agent keeps running, the shell keeps its state between toggles |
+| `C-F12` | emergency prefix: `C-F12` then any usual tmux key |
+
+Detach (`d`, `D`) and suspend (`C-z`) are unbound: either would end or
+freeze the sandbox. The config is generated at every launch
+(`/opt/sandbox-config/tmux.conf`); a `.tmux.conf` in the home template
+replaces it.
 
 ## Configuration
 

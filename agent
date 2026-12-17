@@ -1518,6 +1518,36 @@ if [[ -r /opt/sandbox-config/AGENTS.md ]]; then
 fi
 exec "$@"
 EOF
+
+  # The sandbox's tmux (tmux mode). No prefix, so every key (C-a, C-b, ...)
+  # reaches the agent; only C-F10..C-F12, which nothing else uses, are
+  # taken. An outer tmux can send them (see agent-tmux's tmux.conf.agent).
+  cat > "$vm_config_dir"/tmux.conf <<'TMUX_CONF_EOF'
+# Short escape time keeps Esc responsive in vim and opencode
+set -s escape-time 10
+set -g mouse on
+set -g history-limit 50000
+set -g mode-keys vi
+set -g status off
+# Keep the window open if the agent fails so the error can be read
+set -g remain-on-exit failed
+# No prefix: C-a and C-b go to the agent
+set -g prefix None
+set -g prefix2 None
+unbind C-b
+# C-F12: emergency prefix (C-F12 then any usual tmux key)
+bind -n C-F12 switch-client -T prefix
+# C-F11: toggle a popup shell; its session survives between toggles
+bind -n C-F11 if -F '#{==:#{session_name},shell}' detach-client {
+  display-popup -E -w 85% -h 85% -d /workspace "tmux new-session -A -s shell"
+}
+# C-F10: copy mode (scroll back, select with v, copy with y)
+bind -n C-F10 copy-mode
+# Detaching or suspending the only client would end or freeze the sandbox
+unbind d
+unbind D
+unbind C-z
+TMUX_CONF_EOF
 }
 
 # Set up (if needed) and start the gateway; $1=force regenerates everything
@@ -2205,20 +2235,6 @@ needs_dotfile .bash_logout  && skel .bash_logout  | install_dotfile .bash_logout
 needs_dotfile .bash_profile && skel .bash_profile | install_dotfile .bash_profile
 needs_dotfile .bashrc && skel .bashrc | install_dotfile .bashrc
 
-# Set up tmux config
-needs_dotfile .tmux.conf && sed -E 's/^ {2}//' << 'EOF' | install_dotfile .tmux.conf
-  # Short escape time keeps Esc responsive in vim and opencode
-  set -s escape-time 10
-  set -g mouse on
-  set -g history-limit 50000
-  # Keep the window open if the agent fails so the error can be read
-  set -g remain-on-exit failed
-  # Use C-a so it does not clash with a tmux running on the host
-  unbind C-b
-  set -g prefix C-a
-  bind C-a send-prefix
-EOF
-
 # --subscription: put the kept login into the fresh home
 if $subscription; then
   mkdir -p -- "$sandbox_home/.claude" || exit 1
@@ -2254,7 +2270,11 @@ exec "$1" "${c[@]}" "${@:2}"' ;;
 fi
 cmd=(bash -ic "$run_agent" bash "$agent" "$@")
 if [[ "$use_tmux" == true ]]; then
-  cmd=(tmux new-session -s "$agent" -n "$agent" -- "${cmd[@]}")
+  # The generated config (vm-config/tmux.conf), unless the home template
+  # brings its own .tmux.conf
+  tmux_conf=(-f /opt/sandbox-config/tmux.conf)
+  [[ -e "$skel_mount/.tmux.conf" || -L "$skel_mount/.tmux.conf" ]] && tmux_conf=()
+  cmd=(tmux "${tmux_conf[@]}" new-session -s "$agent" -n "$agent" -- "${cmd[@]}")
 fi
 # Sandbox start-up (links pi's config), then the session
 cmd=(bash /opt/sandbox-config/init.sh "${cmd[@]}")
