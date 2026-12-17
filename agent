@@ -1551,7 +1551,7 @@ unbind D
 unbind C-z
 TMUX_CONF_EOF
 
-  # No-tmux mode: bash --rcfile agent.rc -i -s AGENT [ARGS...]. The agent
+  # Both modes: bash --rcfile agent.rc -i -s AGENT [ARGS...]. The agent
   # runs as a job of this interactive shell, so Ctrl+Z gives a shell in the
   # sandbox and fg goes back. The shell exits with the agent's status as
   # soon as the agent ends, so the sandbox still ends with the agent.
@@ -2323,28 +2323,26 @@ for a in "$@"; do
     -s) [[ "$agent" == opencode ]] && continue_session=false ;;
   esac
 done
-run_agent='exec "$@"'
 if $continue_session; then
   case $agent in
-    claude) run_agent='c=(); compgen -G "$HOME/.claude/projects/-workspace/*.jsonl" >/dev/null && c=(--continue)
-exec "$1" "${c[@]}" "${@:2}"'
-            # the same check, in agent.rc (no-tmux mode)
-            podman_args+=(-e SANDBOX_CLAUDE_CONTINUE=1) ;;
+    # Claude refuses --continue without a session: agent.rc checks first
+    claude) podman_args+=(-e SANDBOX_CLAUDE_CONTINUE=1) ;;
     *)      set -- --continue "$@" ;;
   esac
 fi
-if [[ "$use_tmux" == true ]]; then
-  cmd=(bash -ic "$run_agent" bash "$agent" "$@")
-  # The generated config (vm-config/tmux.conf), unless the home template
-  # brings its own .tmux.conf
-  tmux_conf=(-f /opt/sandbox-config/tmux.conf)
+
+# The session the sandbox runs (cmd): the agent as a job of an interactive
+# shell (vm-config/agent.rc), so Ctrl+Z gives a shell in the sandbox and fg
+# goes back; in tmux mode, inside the generated tmux config, unless the
+# home template brings its own .tmux.conf. $@: the agent's arguments
+session_cmd() {
+  local tmux_conf=(-f /opt/sandbox-config/tmux.conf)
+  cmd=(bash --rcfile /opt/sandbox-config/agent.rc -i -s "$agent" "$@")
+  [[ "$use_tmux" == true ]] || return 0
   [[ -e "$skel_mount/.tmux.conf" || -L "$skel_mount/.tmux.conf" ]] && tmux_conf=()
   cmd=(tmux "${tmux_conf[@]}" new-session -s "$agent" -n "$agent" -- "${cmd[@]}")
-else
-  # The agent as a job of an interactive shell: Ctrl+Z gives a shell in
-  # the sandbox, fg goes back (vm-config/agent.rc)
-  cmd=(bash --rcfile /opt/sandbox-config/agent.rc -i -s "$agent" "$@")
-fi
+}
+session_cmd "$@"
 # Sandbox start-up (links pi's config), then the session
 cmd=(bash /opt/sandbox-config/init.sh "${cmd[@]}")
 
