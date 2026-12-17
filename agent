@@ -521,6 +521,8 @@ sandbox_home=
 agents=(claude opencode pi bash)
 default_agent=claude
 use_tmux=true
+# Inside tmux, name the window after the project (and record it for agent-tmux)
+tmux_window_name=true
 # Continue the agent's most recent session in this workspace
 agent_continue=false
 # The sandbox home is ephemeral by default: a fresh directory seeded from
@@ -1657,6 +1659,7 @@ write_default_config() {
 
 # default_agent=claude                 # claude | opencode | pi | bash
 # use_tmux=true
+# tmux_window_name=true                # name the tmux window after the project
 # agent_continue=false                 # true: continue the last session (--new skips it)
 # ephemeral_home=true                  # false: persistent homes (--persistent does it per launch)
 # home subpaths kept across ephemeral launches (default: the agents' sessions);
@@ -1716,6 +1719,11 @@ fi
 if [[ "$use_tmux" != true && "$use_tmux" != false ]]; then
   echo "Warning: use_tmux must be true or false - using true" >&2
   use_tmux=true
+fi
+
+if [[ "$tmux_window_name" != true && "$tmux_window_name" != false ]]; then
+  echo "Warning: tmux_window_name must be true or false - using true" >&2
+  tmux_window_name=true
 fi
 
 if [[ "$claude_subscription" != true && "$claude_subscription" != false ]]; then
@@ -2083,6 +2091,29 @@ save_claude_login() {
   fi
 }
 
+# Running inside tmux (on the host): name the window after the project and
+# record it in window options for agent-tmux (@agent_project, the workspace;
+# @agent_mode, tmux or none). Best effort: never fails a launch.
+window_marked=false
+tmux_window_mark() {
+  [[ "$tmux_window_name" == true && -n "${TMUX:-}" && -n "${TMUX_PANE:-}" ]] || return 0
+  tmux rename-window -t "$TMUX_PANE" -- "${1##*/}" 2>/dev/null &&
+    tmux set -w -t "$TMUX_PANE" @agent_project "$1" 2>/dev/null &&
+    tmux set -w -t "$TMUX_PANE" @agent_mode "$2" 2>/dev/null &&
+    window_marked=true
+  return 0
+}
+
+# Put the window back: drop the options, let tmux name it again
+tmux_window_unmark() {
+  [[ "$window_marked" == true ]] || return 0
+  tmux set -wu -t "$TMUX_PANE" @agent_project 2>/dev/null
+  tmux set -wu -t "$TMUX_PANE" @agent_mode 2>/dev/null
+  tmux set -w -t "$TMUX_PANE" automatic-rename on 2>/dev/null
+  window_marked=false
+  return 0
+}
+
 cleanup() {
   if $container_started; then
     echo "Cleaning up sandbox..." >&2
@@ -2095,6 +2126,7 @@ cleanup() {
   if [[ -n "$skel_mount" && "$skel_mount" != "$skels_dir" ]]; then
     rm -rf -- "$skel_mount"
   fi
+  tmux_window_unmark
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -2483,6 +2515,7 @@ if ! flock -n "$overlay_lock"; then
   exit 1
 fi
 
+tmux_window_mark "$workspace" "$($use_tmux && echo tmux || echo none)"
 container_started=true
 podman run -it --rm \
   --name "$sandbox_name" \

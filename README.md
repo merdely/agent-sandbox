@@ -188,6 +188,13 @@ With `agent_continue=true` in the config, claude, pi and opencode get
 choose a session (`-c`, `-r`, `--resume`, `--session`, ...), when
 `--new` is given, or for claude when the workspace has no session yet.
 
+When `agent` runs inside tmux on your machine, it names the tmux window
+after the project (the workspace's directory name) and records the
+workspace in the window options `@agent_project` and `@agent_mode`
+(`tmux` or `none`), which agent-tmux uses to find open projects. When the
+sandbox ends, the options are removed and tmux names the window again.
+`tmux_window_name=false` turns this off.
+
 Examples:
 
 ```sh
@@ -232,6 +239,7 @@ never overwritten.
 # --- basics -----------------------------------------------------------
 # default_agent=claude           # claude | opencode | pi | bash
 # use_tmux=true
+# tmux_window_name=true         # inside tmux, name the window after the project
 # agent_continue=false           # true: continue the last session (--new skips it)
 # ephemeral_home=true            # false: persistent homes (--persistent does it per launch)
 # ephemeral_home_persist=(.pi/agent/sessions .claude/projects .local/share/opencode/db)
