@@ -440,6 +440,7 @@ update_containerfile() {
                 unzip zip xz bzip2 shellcheck rsync file tree \
                 base-devel go python3 nodejs npm lesspipe \
                 cargo rust clang lld zig github-cli glab tea forgejo-cli \
+                gradle cargo-ndk cmake terraform opentofu ansible \
                 lazygit git subversion mercurial opencode \
             && rm -Rf /var/cache/pacman/pkg
 
