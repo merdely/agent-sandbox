@@ -140,7 +140,8 @@ Options are long only, so short options can go to the agent:
   template
 - `--update-squid` — rebuild and restart the squid egress proxy (egress
   config changes apply on their own at the next launch)
-- `--reset` — discard the agent's saved changes to the workspace
+- `--reset` — discard the agent's saved changes to the workspace (asks
+  first; `--yes` skips the question)
 - `--update-gateway` — rebuild and restart the credential gateway (route
   changes apply on their own at the next launch)
 - `--web` — read-only web: GET/HEAD to any public HTTPS site (decrypted

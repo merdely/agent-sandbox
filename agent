@@ -1761,7 +1761,8 @@ usage() {
   echo "  --update-squid      : rebuild and restart squid (egress changes apply on their own)"
   echo "  --update-gateway    : rebuild and restart the credential gateway (config changes"
   echo "                        apply on their own)"
-  echo "  --reset             : discard agent's saved changes to workspace"
+  echo "  --reset             : discard agent's saved changes to workspace (asks first)"
+  echo "  --yes               : don't ask before --reset"
   echo "  --web               : read-only web: GET/HEAD to any public HTTPS site (decrypted"
   echo "                        and filtered; small amounts of data can still leave in URLs)"
   echo "  --subscription      : subscription mode: Claude Code uses your own claude.ai login"
@@ -1794,6 +1795,7 @@ agent=$default_agent
 build_only=false
 force_update=false
 reset_overlay=false
+assume_yes=false
 gateway_update=false
 squid_update=false
 web_readonly=false
@@ -1837,6 +1839,7 @@ while (( $# > 0 )); do
     --update-squid)     squid_update=true ;;
     --update-gateway)   gateway_update=true ;;
     --reset)            reset_overlay=true ;;
+    --yes)              assume_yes=true ;;
     --web)              web_readonly=true ;;
     --subscription)     subscription=true ;;
     --gateway)          gateway_forced=true ;;
@@ -2163,9 +2166,11 @@ overlay_lock_file=$overlay_dir/lock
 # Remove files in overlay upper/work to use updated base layer
 if $reset_overlay && [[ -d "$overlay_dir" ]]; then
   echo "Discarding all of the agent's unsaved changes to $workspace"
-  echo "Export anything you want to keep first"
-  read -rp "Proceed? [y/N] "
-  [[ "$REPLY" != [yY]* ]] && exit 1
+  if ! $assume_yes; then
+    echo "Export anything you want to keep first"
+    read -rp "Proceed? [y/N] " || REPLY=
+    [[ "$REPLY" != [yY]* ]] && exit 1
+  fi
   if ! flock -n -o "$overlay_lock_file" \
       podman unshare rm -rf -- "$overlay_dir"/{upper,work}; then
     echo "Error: Could not reset $overlay_dir (is sandbox still using $workspace?)" >&2
