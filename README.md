@@ -167,6 +167,10 @@ Options are long only, so short options can go to the agent:
   shell, `C-F11`, keeps it running). Tested with Claude Code and pi;
   opencode is untested.
 - `--new` — start a new session even with `agent_continue=true`
+- `--loopback-fix` — make servers that listen on port 0 work in the
+  sandbox (Gradle's daemons and test workers). `loopback_fix=true` in the
+  config turns it on for every launch, `loopback_fix_workspaces=(...)` for
+  the listed workspaces only; `--no-loopback-fix` turns it off
 
 Options with a value also take the `--name=NAME` form.
 

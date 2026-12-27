@@ -497,6 +497,53 @@ EOF
   sed -Ei 's/^ {8}//' "$HOME"/.config/"$progname"/Containerfile
 }
 
+# libkrun's socket proxy (TSI) gives a TCP socket bound to port 0 on
+# loopback or the wildcard address a different port than getsockname()
+# reports, so nothing can connect to it (Gradle's daemon and test workers,
+# language servers, ...). With --loopback-fix, init.sh compiles this in the
+# sandbox and preloads it into every process started after it: such a bind()
+# gets a random free port instead, and fixed ports work under TSI.
+write_krun_bind0_shim() {
+  cat > "$1"/krun-bind0.c <<'EOF'
+// Work around libkrun TSI: a TCP socket bound to port 0 on loopback or the
+// wildcard address listens on a different port than getsockname() reports,
+// so nothing can connect to it. Pick a random free port instead.
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static int (*real_bind)(int, const struct sockaddr *, socklen_t);
+
+int bind(int fd, const struct sockaddr *addr, socklen_t len) {
+  if (!real_bind) real_bind = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_NEXT, "bind");
+  int type = 0; socklen_t tl = sizeof type;
+  struct sockaddr_storage ss;
+  in_port_t *port = NULL;
+  if (addr && len <= sizeof ss && getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &tl) == 0 && type == SOCK_STREAM) {
+    memcpy(&ss, addr, len);
+    if (ss.ss_family == AF_INET && len >= sizeof(struct sockaddr_in))
+      port = &((struct sockaddr_in *)&ss)->sin_port;
+    else if (ss.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6))
+      port = &((struct sockaddr_in6 *)&ss)->sin6_port;
+  }
+  if (!port || *port != 0) return real_bind(fd, addr, len);
+  unsigned seed = (unsigned)time(NULL) ^ ((unsigned)getpid() << 16) ^ (unsigned)fd;
+  for (int i = 0; i < 200; i++) {
+    *port = htons((in_port_t)(32768 + rand_r(&seed) % 28000));  // 32768-60767
+    int r = real_bind(fd, (struct sockaddr *)&ss, len);
+    if (r == 0 || errno != EADDRINUSE) return r;
+  }
+  return real_bind(fd, addr, len);  // give up: original behaviour
+}
+EOF
+}
+
 # Container build function to be called with --build or if the container does not exist
 build_container() {
   builddir=$(mktemp -d) || return 1
@@ -604,6 +651,12 @@ subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
 # gateway instead.
 # Shells (--shell, --root), pi and opencode are not affected.
 claude_subscription=false
+
+# --loopback-fix by default: true for every launch, or list workspaces
+# (paths) that get it. --loopback-fix / --no-loopback-fix override both.
+# Needs a C compiler (cc) in the image.
+loopback_fix=false
+loopback_fix_workspaces=()
 
 # Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
 # Never credentials: names that look like secrets or proxies are refused.
@@ -1393,6 +1446,9 @@ SANDBOX_INSTR_EOF
   # The proxy's CA (certificate only), for sites squid decrypts
   cp -- "$squid_dir"/ca/ca.pem "$vm_config_dir"/squid-ca.pem || exit 1
 
+  # Compiled by init.sh for --loopback-fix
+  write_krun_bind0_shim "$vm_config_dir"
+
   cat > "$vm_config_dir"/init.sh <<'EOF'
 #!/usr/bin/env bash
 
@@ -1518,6 +1574,23 @@ if [[ -r /opt/sandbox-config/AGENTS.md ]]; then
     cat /opt/sandbox-config/AGENTS.md
     [[ -n "$output_note" ]] && printf '\n%s\n' "$output_note"
   } | set_managed_block "$pi_md"
+fi
+
+# --loopback-fix (SANDBOX_LOOPBACK_FIX=1, set by the host): servers that
+# listen on port 0 (Gradle's daemons and test workers, ...) only work with
+# krun-bind0 preloaded. Rebuilt every start, so a planted copy never loads.
+if [[ "${SANDBOX_LOOPBACK_FIX:-}" == 1 ]]; then
+  so=$HOME/.cache/agent-sandbox/krun-bind0.so
+  rm -f -- "$so"
+  if ! command -v cc &>/dev/null; then
+    echo "sandbox: --loopback-fix needs a C compiler (cc) in the image; not enabled" >&2
+  elif mkdir -p -- "${so%/*}" &&
+       err=$(cc -O2 -shared -fPIC -o "$so" /opt/sandbox-config/krun-bind0.c -ldl 2>&1); then
+    export LD_PRELOAD=$so${LD_PRELOAD:+:$LD_PRELOAD}
+  else
+    echo "sandbox: could not build the loopback fix; not enabled:" >&2
+    printf '%s\n' "$err" | head -5 | sed 's/^/  /' >&2
+  fi
 fi
 exec "$@"
 EOF
@@ -1698,6 +1771,11 @@ egress_readonly=(
 # subscription_hosts=(api.anthropic.com platform.claude.com claude.ai)
 # claude_subscription=false            # true: Claude launches use --subscription (--gateway: gateway)
 
+# --loopback-fix: make servers on port 0 (Gradle's daemons and test
+# workers) work in the sandbox; for every launch, or only these workspaces
+# loopback_fix=false
+# loopback_fix_workspaces=(~/Projects/android-app)
+
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
 
@@ -1780,6 +1858,10 @@ usage() {
   echo "  --tmux              : run inside tmux"
   echo "  --no-tmux           : do not run inside tmux"
   echo "  --new               : start a new session even with agent_continue=true"
+  echo "  --loopback-fix      : make servers on port 0 work (Gradle's daemons and test"
+  echo "                        workers); loopback_fix / loopback_fix_workspaces in the"
+  echo "                        config turn it on by default"
+  echo "  --no-loopback-fix   : don't, even if the config turns it on"
   echo
   echo "Short options (-x) before the workspace go to the agent. The first other"
   echo "argument is the workspace; it and everything after it, or after --, go to"
@@ -1796,6 +1878,7 @@ build_only=false
 force_update=false
 reset_overlay=false
 assume_yes=false
+loopback_fix_opt=
 gateway_update=false
 squid_update=false
 web_readonly=false
@@ -1853,6 +1936,8 @@ while (( $# > 0 )); do
     --tmux)             use_tmux=true ;;
     --no-tmux)          use_tmux=false ;;
     --new)              agent_continue=false ;;
+    --loopback-fix)     loopback_fix_opt=true ;;
+    --no-loopback-fix)  loopback_fix_opt=false ;;
     --?*)               echo "Error: Unknown option: ${1%%=*} (agent long options go after the workspace or --)" >&2
                         exit 1 ;;
     -?*)                agent_args+=("$1") ;;     # short options go to the agent
@@ -1965,6 +2050,19 @@ if $workspace_given; then
   [[ ! -d "$workspace" ]] && create_workspace=true
 fi
 workspace=$(realpath -m -- "$workspace") || exit 1
+
+# --loopback-fix: the option, else the config (loopback_fix, or this
+# workspace in loopback_fix_workspaces)
+if [[ -n "$loopback_fix_opt" ]]; then
+  loopback_fix=$loopback_fix_opt
+elif [[ "$loopback_fix" != true ]]; then
+  [[ "$loopback_fix" != false ]] &&
+    echo "Warning: loopback_fix must be true or false - using false" >&2
+  loopback_fix=false
+  for w in "${loopback_fix_workspaces[@]}"; do
+    [[ "$(realpath -m -- "$w")" == "$workspace" ]] && { loopback_fix=true; break; }
+  done
+fi
 
 # Don't let agent rewrite trusted files
 check_mount_path() {
@@ -2560,6 +2658,7 @@ podman run -it --rm \
   -e "SANDBOX_OUTPUT_HOST=$output_host" \
   -e SANDBOX_WEB="$($web_readonly && echo readonly || echo off)" \
   -e SANDBOX_CLAUDE_LOGIN="$($subscription && echo subscription || echo gateway)" \
+  -e SANDBOX_LOOPBACK_FIX="$($loopback_fix && echo 1 || echo 0)" \
   -e NODE_EXTRA_CA_CERTS=/opt/sandbox-config/squid-ca.pem \
   -e SSL_CERT_FILE=/tmp/sandbox-ca-bundle.pem \
   -e CURL_CA_BUNDLE=/tmp/sandbox-ca-bundle.pem \
