@@ -2,6 +2,68 @@
 
 trap 'exit 1' INT TERM
 
+progname="agent-sandbox"
+# Each workspace's /output is $output_root/<workspace key>
+output_root=$HOME/.local/share/$progname/output
+
+# The key a workspace's output folder, overlay and home are named after
+# ($1 = its absolute path)
+workspace_key() {
+  local key
+  key=$(printf '%s' "$1" | sha256sum | cut -c1-16)-${1##*/}
+  printf '%s\n' "${key//[^A-Za-z0-9._-]/_}"
+}
+
+# --output-path [DIR]: the output folder of DIR (default: the current
+# directory), or of the nearest folder above it that has one; inside an
+# output folder, that folder. Fails, printing nothing, when there is none.
+print_output_path() {
+  local d key
+  d=$(realpath -m -- "${1:-$PWD}") || return 1
+  if [[ "$d" == "$output_root"/?* ]]; then
+    key=${d#"$output_root"/}
+    printf '%s\n' "$output_root/${key%%/*}"
+    return 0
+  fi
+  while :; do
+    key=$(workspace_key "$d")
+    if [[ -d "$output_root/$key" ]]; then
+      printf '%s\n' "$output_root/$key"
+      return 0
+    fi
+    [[ "$d" == / ]] && break
+    d=${d%/*}; d=${d:-/}
+  done
+  echo "No $progname output folder for ${1:-$PWD} or any folder above it" >&2
+  return 1
+}
+
+# --zsh / --bash: shell code that keeps ~o (zsh) or $o (bash) pointing at the
+# current project's output folder, for: eval "$(agent --zsh)". One line,
+# with no comments or glob characters, so it also works unquoted.
+print_shell_init() {
+  local self
+  self=$(realpath -- "${BASH_SOURCE[0]}") || return 1
+  self=$(printf '%q' "$self")
+  case $1 in
+    zsh)
+      printf '%s\n' "_agent_sandbox_o() { local d; if d=\$($self --output-path 2>/dev/null); then hash -d o=\"\$d\"; else unhash -d o 2>/dev/null; fi; return 0; }; autoload -Uz add-zsh-hook; add-zsh-hook chpwd _agent_sandbox_o; _agent_sandbox_o;"
+      ;;
+    bash)
+      printf '%s\n' "if ! declare -F _agent_sandbox_o >/dev/null; then PROMPT_COMMAND=\"_agent_sandbox_o\${PROMPT_COMMAND:+; \$PROMPT_COMMAND}\"; fi; _agent_sandbox_o() { if test \"\$PWD\" = \"\${_agent_sandbox_o_pwd-}\"; then return 0; fi; _agent_sandbox_o_pwd=\$PWD; o=\$($self --output-path 2>/dev/null) || o=/nonexistent/no-agent-sandbox-output-here; return 0; }; _agent_sandbox_o;"
+      ;;
+  esac
+}
+
+# Answered before the prerequisite checks: the shell runs these on every cd
+case ${1-} in
+  --output-path)
+    (( $# <= 2 )) || { echo "Usage: agent --output-path [DIR]" >&2; exit 1; }
+    print_output_path "${2-}"; exit ;;
+  --zsh)  print_shell_init zsh; exit ;;
+  --bash) print_shell_init bash; exit ;;
+esac
+
 if [[ -e $HOME/.config/containers/storage.conf ]]; then
   export CONTAINERS_STORAGE_CONF=$HOME/.config/containers/storage.conf
 fi
@@ -563,7 +625,6 @@ build_container() {
   return "$rc"
 }
 
-progname="agent-sandbox"
 sandbox_name=$progname
 sandbox_home=
 agents=(claude opencode pi bash)
@@ -1833,6 +1894,10 @@ usage() {
   echo "                        ephemeral home seeded from the template on every launch)"
   echo "  --persistent        : Use the persistent home for this launch"
   echo "  --output DIR        : Directory to save output (default: $output_dir/WS_KEY)"
+  echo "  --output-path [DIR] : print the output folder of DIR (default: here) or the"
+  echo "                        nearest folder above it; must be the first option"
+  echo "  --zsh / --bash      : print shell code for ~o (zsh) / \$o (bash), the output"
+  echo "                        folder of the project you're in: eval \"\$(agent --zsh)\""
   echo "  --update-containerfile"
   echo "                      : (re-)install ~/.config/$progname/Containerfile from template"
   echo "  --update-network    : (re-)install network definition files from template"
@@ -1886,7 +1951,7 @@ subscription=false
 gateway_forced=false
 podman_args=()
 name_given=false
-output_dir=~/.local/share/"$progname"/output
+output_dir=$output_root
 output_dir_set=false
 update_containerfile_only=false
 update_network_only=false
@@ -1936,6 +2001,8 @@ while (( $# > 0 )); do
     --tmux)             use_tmux=true ;;
     --no-tmux)          use_tmux=false ;;
     --new)              agent_continue=false ;;
+    --output-path|--zsh|--bash)
+                        echo "Error: $1 must be the first option" >&2; exit 1 ;;
     --loopback-fix)     loopback_fix_opt=true ;;
     --no-loopback-fix)  loopback_fix_opt=false ;;
     --?*)               echo "Error: Unknown option: ${1%%=*} (agent long options go after the workspace or --)" >&2
@@ -2106,8 +2173,7 @@ if $create_workspace; then
 fi
 
 # Setup persistent upper-layer for workspace
-ws_key=$(printf '%s' "$workspace" | sha256sum | cut -c1-16)-${workspace##*/}
-ws_key=${ws_key//[^A-Za-z0-9._-]/_}
+ws_key=$(workspace_key "$workspace")
 
 # Key for per-sandbox persistent state (home, home-overrides, kept
 # subpaths): the sandbox name when --name is given, else the workspace key

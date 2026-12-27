@@ -133,6 +133,12 @@ Options are long only, so short options can go to the agent:
 - `--persistent` — use the persistent home for this launch
 - `--output DIR` — directory to save output (default:
   `~/.local/share/agent-sandbox/output/<workspace key>`)
+- `--output-path [DIR]` — print the output folder of DIR (default: the
+  current directory) or of the nearest folder above it that has one, and
+  fail when there is none. Must be the first option
+- `--zsh` / `--bash` — print shell code that keeps `~o` (zsh) or `$o`
+  (bash) pointing at the output folder of the project you're in; see
+  [Output folder shortcut](#output-folder-shortcut)
 - `--update-containerfile` — (re-)install
   `~/.config/agent-sandbox/Containerfile` from template (your copy is
   kept with a timestamp)
@@ -213,6 +219,28 @@ agent --claude . --model opus          # claude in the current directory with ex
 agent --claude -- --model opus         # the same
 agent -h                               # just see the agent's own help
 ```
+
+### Output folder shortcut
+
+Add one line to your shell's startup file:
+
+```sh
+eval "$(agent --zsh)"    # ~/.zshrc:  ~o is the current project's output folder
+eval "$(agent --bash)"   # ~/.bashrc: $o is the current project's output folder
+```
+
+Then, anywhere in a project (or a subfolder, or the output folder
+itself): `ls ~o`, `git am ~o/repo/*.patch`, `cd ~o`. Both ask
+`agent --output-path`, so they always match where the sandbox writes.
+
+- zsh updates `~o` on every `cd`. Where there is no output folder, `~o` is
+  removed, so using it is an error ("no such user or named directory").
+- bash has no named directories, so it is a variable, updated before each
+  prompt (`cd proj && ls $o` on one line still sees the old value). Where
+  there is no output folder, `$o` is `/nonexistent/no-agent-sandbox-output-here`,
+  so commands using it fail instead of acting on `/`.
+- A project's output folder only appears at its first launch. If you were
+  already in the project, `cd` out and back in to pick it up.
 
 ### Keys in tmux mode
 
