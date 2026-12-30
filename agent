@@ -606,6 +606,39 @@ int bind(int fd, const struct sockaddr *addr, socklen_t len) {
 EOF
 }
 
+# The image for this launch: the shared one, or with --image (or its
+# defaults) the shared one plus ~/.config/$progname/images/LAYER, built as
+# localhost/$progname-layer-LAYER. The layer is rebuilt when its file or
+# the shared image changed (a label records both). Prints the image.
+sandbox_image() {
+  local layer=$1 f base sum tag have dir rc=0
+  if [[ -z "$layer" ]]; then
+    printf '%s\n' "localhost/$progname:latest"; return 0
+  fi
+  f=$HOME/.config/$progname/images/$layer
+  tag=localhost/$progname-layer-$layer:latest
+  base=$(podman image inspect -f '{{.Id}}' "localhost/$progname:latest") || return 1
+  sum=$( { printf '%s\n' "$base"; cat -- "$f"; } | sha256sum | cut -c1-64) || return 1
+  have=$(podman image inspect -f '{{index .Labels "'"$progname"'.layer-sum"}}' "$tag" 2>/dev/null)
+  if [[ "$have" != "$sum" ]]; then
+    echo "Building image layer $layer ($f)" >&2
+    dir=$(mktemp -d) || return 1
+    {
+      printf 'FROM localhost/%s:latest\nUSER root\n' "$progname"
+      cat -- "$f"
+      printf '\nUSER node\nENV HOME=/home/node\nWORKDIR /workspace\n'
+    } > "$dir"/Containerfile
+    podman build --pull=never --label "$progname.layer-sum=$sum" -t "$tag" "$dir" >&2 || rc=$?
+    rm -rf -- "$dir"
+    if (( rc != 0 )); then
+      echo "Error: could not build image layer $layer (see above; fix $f)" >&2
+      return 1
+    fi
+    podman image prune -f > /dev/null
+  fi
+  printf '%s\n' "$tag"
+}
+
 # Container build function to be called with --build or if the container does not exist
 build_container() {
   builddir=$(mktemp -d) || return 1
@@ -718,6 +751,13 @@ claude_subscription=false
 # Needs a C compiler (cc) in the image.
 loopback_fix=false
 loopback_fix_workspaces=()
+
+# Extra image layers: ~/.config/$progname/images/LAYER holds Containerfile
+# lines (as root) added on top of the shared image, for the sandboxes that
+# use it: --image LAYER, a --name sandbox whose name has a layer, or
+# workspaces listed here as PATH=LAYER. Rebuilt when the file or the shared
+# image changes. Example: image_workspaces=(~/Projects/niri-config=niri)
+image_workspaces=()
 
 # Extra environment for the sandbox. @GATEWAY@ becomes the gateway's URL.
 # Never credentials: names that look like secrets or proxies are refused.
@@ -1837,6 +1877,12 @@ egress_readonly=(
 # loopback_fix=false
 # loopback_fix_workspaces=(~/Projects/android-app)
 
+# Extra packages for some sandboxes only: put Containerfile lines in
+# ~/.config/agent-sandbox/images/LAYER, e.g. images/niri containing
+#   RUN pacman -Syu --noconfirm niri && rm -rf /var/cache/pacman/pkg
+# Used with --image LAYER, by a --name LAYER sandbox, or for these workspaces:
+# image_workspaces=(~/Projects/niri-config=niri)
+
 # Extra environment for the sandbox; @GATEWAY@ becomes the gateway's URL
 sandbox_env=()
 
@@ -1927,6 +1973,8 @@ usage() {
   echo "                        workers); loopback_fix / loopback_fix_workspaces in the"
   echo "                        config turn it on by default"
   echo "  --no-loopback-fix   : don't, even if the config turns it on"
+  echo "  --image LAYER       : add ~/.config/$progname/images/LAYER on top of the image"
+  echo "                        (default: the --name's layer, or image_workspaces)"
   echo
   echo "Short options (-x) before the workspace go to the agent. The first other"
   echo "argument is the workspace; it and everything after it, or after --, go to"
@@ -1944,6 +1992,7 @@ force_update=false
 reset_overlay=false
 assume_yes=false
 loopback_fix_opt=
+image_layer=
 gateway_update=false
 squid_update=false
 web_readonly=false
@@ -2004,6 +2053,7 @@ while (( $# > 0 )); do
     --output-path|--zsh|--bash)
                         echo "Error: $1 must be the first option" >&2; exit 1 ;;
     --loopback-fix)     loopback_fix_opt=true ;;
+    --image|--image=*)  long_value "$@"; image_layer=$optval ;;
     --no-loopback-fix)  loopback_fix_opt=false ;;
     --?*)               echo "Error: Unknown option: ${1%%=*} (agent long options go after the workspace or --)" >&2
                         exit 1 ;;
@@ -2117,6 +2167,32 @@ if $workspace_given; then
   [[ ! -d "$workspace" ]] && create_workspace=true
 fi
 workspace=$(realpath -m -- "$workspace") || exit 1
+
+# Extra image layer: --image, else the --name's own layer, else
+# image_workspaces
+images_dir=$HOME/.config/$progname/images
+if [[ -z "$image_layer" ]]; then
+  if $name_given && [[ -f "$images_dir/$sandbox_name" ]]; then
+    image_layer=$sandbox_name
+  else
+    for m in "${image_workspaces[@]}"; do
+      if [[ "$m" != ?*=?* ]]; then
+        echo "Warning: image_workspaces entry must be PATH=LAYER: '$m'" >&2; continue
+      fi
+      [[ "$(realpath -m -- "${m%=*}")" == "$workspace" ]] && { image_layer=${m##*=}; break; }
+    done
+  fi
+fi
+if [[ -n "$image_layer" ]]; then
+  if [[ ! "$image_layer" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; then
+    echo "Error: Invalid image layer name '$image_layer' (use letters, digits, '.', '_' and '-')" >&2
+    exit 1
+  fi
+  if [[ ! -f "$images_dir/$image_layer" ]]; then
+    echo "Error: no image layer $images_dir/$image_layer" >&2
+    exit 1
+  fi
+fi
 
 # --loopback-fix: the option, else the config (loopback_fix, or this
 # workspace in loopback_fix_workspaces)
@@ -2384,6 +2460,7 @@ if ! podman image exists localhost/$progname:latest; then
     exit 1
   fi
 fi
+image=$(sandbox_image "$image_layer") || exit 1
 
 # Create directory for sandbox user data
 sandbox_home=$(realpath -m -- "$sandbox_home") || exit 1
@@ -2738,5 +2815,5 @@ podman run -it --rm \
   "${security_opts[@]}" \
   "${persist_opts[@]}" \
   -e "SANDBOX_PERSIST_LIST=$persist_list" \
-  "$progname" "${cmd[@]}" {overlay_lock}>&- {keep_lock}>&-
+  "$image" "${cmd[@]}" {overlay_lock}>&- {keep_lock}>&-
 

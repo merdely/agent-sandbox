@@ -173,6 +173,9 @@ Options are long only, so short options can go to the agent:
   shell, `C-F11`, keeps it running). Tested with Claude Code and pi;
   opencode is untested.
 - `--new` — start a new session even with `agent_continue=true`
+- `--image LAYER` — add the extra image layer
+  `~/.config/agent-sandbox/images/LAYER` for this launch; see
+  [Extra packages for some sandboxes](#extra-packages-for-some-sandboxes)
 - `--loopback-fix` — make servers that listen on port 0 work in the
   sandbox (Gradle's daemons and test workers). `loopback_fix=true` in the
   config turns it on for every launch, `loopback_fix_workspaces=(...)` for
@@ -219,6 +222,30 @@ agent --claude . --model opus          # claude in the current directory with ex
 agent --claude -- --model opus         # the same
 agent -h                               # just see the agent's own help
 ```
+
+### Extra packages for some sandboxes
+
+To give only some sandboxes extra packages, without changing the shared
+image, put Containerfile lines in `~/.config/agent-sandbox/images/LAYER`.
+They run as root on top of the shared image, for example
+`~/.config/agent-sandbox/images/niri`:
+
+```dockerfile
+RUN pacman -Syu --noconfirm niri && rm -rf /var/cache/pacman/pkg
+```
+
+A launch uses a layer when:
+
+1. `--image niri` is given, or else
+2. it is a `--name niri` sandbox (a layer with the sandbox's name), or else
+3. its workspace is listed in the config:
+   `image_workspaces=(~/Projects/niri-config=niri)`
+
+The layer is built as `localhost/agent-sandbox-layer-LAYER` the first
+time it is used, and rebuilt automatically when its file changes or the
+shared image is rebuilt (`--build`, `--update-all`). Only the layer's
+own lines are built, not the shared image. Other sandboxes are not
+affected.
 
 ### Output folder shortcut
 
