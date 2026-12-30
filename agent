@@ -3,7 +3,7 @@
 trap 'exit 1' INT TERM
 
 progname="agent-sandbox"
-version=1.1.0
+version=1.2.0
 # Each workspace's /output is $output_root/<workspace key>
 output_root=$HOME/.local/share/$progname/output
 
