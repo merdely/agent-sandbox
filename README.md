@@ -124,6 +124,7 @@ usage: agent [Options] [agent_short_options] [workspace] [agent_options]
 Options are long only, so short options can go to the agent:
 
 - `--help` — help
+- `--version` — print the version
 - `--name NAME` — name the sandbox; persistent homes are then shared per
   name at `~/.local/share/agent-sandbox/homes/NAME`, and the home
   template is `~/.config/agent-sandbox/home-overrides/NAME` layered over

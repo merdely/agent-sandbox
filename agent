@@ -3,6 +3,7 @@
 trap 'exit 1' INT TERM
 
 progname="agent-sandbox"
+version=1.1.0
 # Each workspace's /output is $output_root/<workspace key>
 output_root=$HOME/.local/share/$progname/output
 
@@ -57,6 +58,7 @@ print_shell_init() {
 
 # Answered before the prerequisite checks: the shell runs these on every cd
 case ${1-} in
+  --version) printf '%s %s\n' "$progname" "$version"; exit ;;
   --output-path)
     (( $# <= 2 )) || { echo "Usage: agent --output-path [DIR]" >&2; exit 1; }
     print_output_path "${2-}"; exit ;;
@@ -1932,6 +1934,7 @@ usage() {
   echo
   echo "Options (long only; short options are passed to the agent):"
   echo "  --help              : this help text"
+  echo "  --version           : print the version"
   echo "  --name NAME         : Name the sandbox; persistent homes are then shared per"
   echo "                        name at ~/.local/share/$progname/homes/NAME, and the"
   echo "                        home template is ~/.config/$progname/home-overrides/NAME"
@@ -2027,6 +2030,7 @@ while (( $# > 0 )); do
   case $1 in
     --)                 shift; agent_args+=("$@"); break ;;
     --help)             usage ;;
+    --version)          printf '%s %s\n' "$progname" "$version"; exit ;;
     --name|--name=*)    long_value "$@"; sandbox_name=$optval; name_given=true ;;
     --home|--home=*)    long_value "$@"; sandbox_home=$optval ;;
     --output|--output=*) long_value "$@"; output_dir=$optval; output_dir_set=true ;;
