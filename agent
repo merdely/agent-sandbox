@@ -798,6 +798,11 @@ claude_managed_dir=$state_dir/claude-managed     # mounted at /etc/claude-code
 claude_sub_dir=$state_dir/claude-managed-subscription  # the same, for -A
 # Claude Code's login for --subscription, kept between launches (only this file)
 claude_login_file=$HOME/.local/share/$progname/claude-login/credentials.json
+# A long-lived token from `claude setup-token` (agent --claude-token saves
+# it): when present, every --subscription sandbox uses it as
+# CLAUDE_CODE_OAUTH_TOKEN instead of the kept login, so one login serves
+# all of them, also at the same time
+claude_token_file=$HOME/.config/$progname/claude-token
 gateway_dir=$state_dir/gateway                   # gateway image and config
 squid_dir=$state_dir/squid                       # squid image, config and CA
 connect_helper=$state_dir/connect-networks.sh    # squid/gateway ExecStartPost
@@ -1962,6 +1967,8 @@ usage() {
   echo "                        login. Needs the default ephemeral home. claude_subscription=true"
   echo "                        in the config makes it the default for Claude Code launches"
   echo "  --gateway           : use the gateway for Claude Code (overrides claude_subscription)"
+  echo "  --claude-token      : save a token from \`claude setup-token\` for every --subscription"
+  echo "                        sandbox (log in once for all of them); empty input removes it"
   echo "  --build             : (re-)build the container"
   echo "  --update-all        : all of the --update-* steps above, then --build"
   echo "  --claude            : run with claude"
@@ -1996,6 +2003,7 @@ reset_overlay=false
 assume_yes=false
 loopback_fix_opt=
 image_layer=
+claude_token_set=false
 gateway_update=false
 squid_update=false
 web_readonly=false
@@ -2044,6 +2052,7 @@ while (( $# > 0 )); do
     --web)              web_readonly=true ;;
     --subscription)     subscription=true ;;
     --gateway)          gateway_forced=true ;;
+    --claude-token)     claude_token_set=true ;;
     --build)            build_only=true ;;
     --update-all)       update_all=true ;;
     --claude)           agent=claude ;;
@@ -2089,6 +2098,32 @@ reinstall_network() {
   update_service_files
   systemctl --user restart "$progname"-egress-network.service
 }
+
+# --claude-token: save (or with empty input remove) the shared token
+if $claude_token_set; then
+  if [[ -t 0 ]]; then
+    echo "Run \`claude setup-token\` (on this machine, or in agent --subscription --shell)," >&2
+    echo "then paste the token it prints (input is hidden; empty removes the saved token)." >&2
+    read -rs -p "Token: " token; echo >&2
+  else
+    IFS= read -r token || [[ -n "$token" ]]
+  fi
+  token=${token//[[:space:]]/}
+  if [[ -z "$token" ]]; then
+    rm -f -- "$claude_token_file"
+    echo "Removed $claude_token_file; --subscription sandboxes use the kept login again" >&2
+    exit 0
+  fi
+  if [[ ! "$token" =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]]; then
+    echo "Error: that doesn't look like a token from claude setup-token (sk-ant-...)" >&2
+    exit 1
+  fi
+  mkdir -p -- "${claude_token_file%/*}" || exit 1
+  ( umask 077 && printf '%s\n' "$token" > "$claude_token_file.tmp" ) &&
+    mv -f -- "$claude_token_file.tmp" "$claude_token_file" || exit 1
+  echo "Saved $claude_token_file; every --subscription sandbox now uses it" >&2
+  exit 0
+fi
 
 if $update_containerfile_only; then
   reinstall_containerfile
@@ -2307,6 +2342,8 @@ container_started=false
 save_claude_login() {
   local home=$ephemeral_home_dir f dir=${claude_login_file%/*} real tmp
   [[ -n "$home" ]] || return 0
+  # The shared token needs nothing kept
+  [[ -n "$claude_token" ]] && return 0
   f=$home/.claude/.credentials.json
   if [[ ! -e "$f" && ! -L "$f" ]]; then
     # Logged out (or never logged in): don't keep an old login around
@@ -2329,6 +2366,9 @@ save_claude_login() {
     return 0
   fi
   cmp -s -- "$f" "$claude_login_file" && return 0
+  # Unchanged since this launch put it there: another sandbox may have
+  # kept a newer login since, which this older copy must not replace
+  [[ -n "$claude_login_installed" && "$(sha256sum < "$f")" == "$claude_login_installed" ]] && return 0
   mkdir -p -- "$dir" && chmod 700 -- "$dir" || return 0
   tmp=$(mktemp -- "$dir/.credentials.XXXXXX") || return 0
   if cat -- "$f" > "$tmp" && chmod 600 -- "$tmp" && mv -f -- "$tmp" "$claude_login_file"; then
@@ -2549,13 +2589,29 @@ needs_dotfile .bash_logout  && skel .bash_logout  | install_dotfile .bash_logout
 needs_dotfile .bash_profile && skel .bash_profile | install_dotfile .bash_profile
 needs_dotfile .bashrc && skel .bashrc | install_dotfile .bashrc
 
-# --subscription: put the kept login into the fresh home
+# --subscription: the shared token (agent --claude-token), else the kept
+# login put into the fresh home
+claude_token=
+claude_login_installed=
 if $subscription; then
   mkdir -p -- "$sandbox_home/.claude" || exit 1
-  if [[ -s "$claude_login_file" ]]; then
+  if [[ -e "$claude_token_file" ]]; then
+    if [[ -n "$(find "$claude_token_file" -perm /077 2>/dev/null)" ]]; then
+      chmod 600 -- "$claude_token_file" &&
+        echo "Note: made $claude_token_file readable only by you" >&2
+    fi
+    claude_token=$(tr -d '[:space:]' < "$claude_token_file")
+    if [[ ! "$claude_token" =~ ^sk-ant-[A-Za-z0-9_-]{20,}$ ]]; then
+      echo "Error: $claude_token_file doesn't hold a token from claude setup-token; save one with agent --claude-token" >&2
+      exit 1
+    fi
+    echo "Subscription mode: using the shared token from $claude_token_file" >&2
+  elif [[ -s "$claude_login_file" ]]; then
     install -m 600 -- "$claude_login_file" "$sandbox_home/.claude/.credentials.json" || exit 1
+    claude_login_installed=$(sha256sum < "$claude_login_file")
   else
-    echo "Subscription mode: no kept login yet; run /login in Claude Code once (it is kept for later --subscription launches)" >&2
+    echo "Subscription mode: no kept login yet; run /login in Claude Code once (it is kept for later --subscription launches)," >&2
+    echo "                   or log in once for every sandbox with agent --claude-token" >&2
   fi
   [[ "$agent" != claude && "$agent" != bash ]] && echo "Note: -A only changes Claude Code; $agent still uses the gateway" >&2
   echo "Subscription mode: Claude Code's claude.ai login is inside this sandbox, readable by the agent" >&2
@@ -2766,6 +2822,11 @@ fi
 
 tmux_window_mark "$workspace" "$($use_tmux && echo tmux || echo none)"
 container_started=true
+# The shared token reaches the sandbox by name only (-e NAME takes podman's
+# own environment), so it is never on a command line
+claude_token_args=()
+[[ -n "$claude_token" ]] && claude_token_args=(-e CLAUDE_CODE_OAUTH_TOKEN)
+CLAUDE_CODE_OAUTH_TOKEN=$claude_token \
 podman run -it --rm \
   --name "$sandbox_name" \
   --hostname "$sandbox_name" \
@@ -2805,6 +2866,7 @@ podman run -it --rm \
   -e "SANDBOX_OUTPUT_HOST=$output_host" \
   -e SANDBOX_WEB="$($web_readonly && echo readonly || echo off)" \
   -e SANDBOX_CLAUDE_LOGIN="$($subscription && echo subscription || echo gateway)" \
+  "${claude_token_args[@]}" \
   -e SANDBOX_LOOPBACK_FIX="$($loopback_fix && echo 1 || echo 0)" \
   -e NODE_EXTRA_CA_CERTS=/opt/sandbox-config/squid-ca.pem \
   -e SSL_CERT_FILE=/tmp/sandbox-ca-bundle.pem \

@@ -159,6 +159,9 @@ Options are long only, so short options can go to the agent:
   in the config makes it the default for Claude Code launches
 - `--gateway` — use the gateway for Claude Code (overrides
   `claude_subscription`)
+- `--claude-token` — save a long-lived token from `claude setup-token`
+  so every `--subscription` sandbox shares one login; empty input
+  removes it. See [One login for all subscription sandboxes](#one-login-for-all-subscription-sandboxes)
 - `--build` — (re-)build the sandbox container and exit
 - `--update-all` — run `--update-containerfile`, `--update-network`,
   `--update-squid` and `--update-gateway`, then `--build`, and exit
@@ -247,6 +250,30 @@ time it is used, and rebuilt automatically when its file changes or the
 shared image is rebuilt (`--build`, `--update-all`). Only the layer's
 own lines are built, not the shared image. Other sandboxes are not
 affected.
+
+### One login for all subscription sandboxes
+
+By default a `--subscription` sandbox gets a copy of the last kept
+Claude Code login and saves it back when it exits. Copies drift apart
+when several sandboxes run at once: a sandbox refreshing its login
+leaves the others' copies stale, and you end up running `/login` again.
+
+To log in once for all of them, create a long-lived token and save it:
+
+```sh
+agent --subscription --shell   # or on this machine, if Claude Code is installed
+claude setup-token             # log in in the browser; it prints sk-ant-...
+exit
+agent --claude-token           # paste it (hidden); saved to ~/.config/agent-sandbox/claude-token
+```
+
+Every `--subscription` sandbox then gets it as `CLAUDE_CODE_OAUTH_TOKEN`
+(passed through podman's environment, never on a command line) instead
+of a login copy; nothing is kept or saved back. As with the copied login,
+the agent can read it. It stays valid much longer than a login, so if
+it may have leaked, revoke it in your claude.ai account and save a new
+one. `agent --claude-token` with empty input removes it, and the kept
+login is used again.
 
 ### Output folder shortcut
 
