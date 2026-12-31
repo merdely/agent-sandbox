@@ -100,6 +100,69 @@ the container exits and is restarted; while the rendered config is
 missing, the gateway is not considered up and agent launches wait up to
 30 seconds for it.
 
+## Claude subscription through the gateway
+
+A Claude subscription (Pro/Max) can go through the gateway like an API
+key, so the sandbox never holds your login: it sends a placeholder, and
+the gateway replaces it with the real token. Unlike `--subscription`,
+the sandbox needs no direct tunnel to Anthropic, and the agent cannot
+read the token.
+
+1. Create a long-lived token (valid for a year) with `claude setup-token`
+   (on this machine, or in `agent --subscription --shell`). It prints
+   `sk-ant-oat01-...`.
+2. Store it in your secrets backend, e.g. in `secrets.json`:
+
+   ```json
+   "claude-subscription": { "token": "sk-ant-oat01-..." }
+   ```
+
+   (OpenBao/Vault: a KV v2 secret with a `token` field.)
+3. Add a route that sends it as a Bearer token:
+
+   ```sh
+   gateway_routes+=(
+     "name=claude upstream=https://api.anthropic.com
+      secret=claude-subscription field=token auth=header:Authorization:Bearer
+      allow=POST:/v1/messages,POST:/v1/messages/count_tokens,GET:/v1/models,GET:/v1/models/*"
+   )
+   ```
+
+4. In `~/.config/agent-sandbox/agents/claude-managed-settings.json`,
+   **remove `apiKeyHelper`**, point `ANTHROPIC_BASE_URL` at the route and
+   set a placeholder token:
+
+   ```json
+   {
+     "allowedProviders": ["customEndpoint"],
+     "env": {
+       "ANTHROPIC_BASE_URL": "@GATEWAY@/claude",
+       "CLAUDE_CODE_OAUTH_TOKEN": "agent-sandbox-placeholder",
+       "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"
+     }
+   }
+   ```
+
+5. Launch without `--subscription` (`claude_subscription=false`, the
+   default). If you saved the token with `agent --claude-token` before,
+   remove that copy: run `agent --claude-token` and enter nothing.
+
+Why each piece matters:
+
+- The placeholder makes Claude Code act as a subscription client: it
+  sends `Authorization: Bearer <placeholder>` and the subscription's
+  `anthropic-beta: oauth-...` header, which the gateway passes on. The
+  placeholder can be any text; `sk-ant-...` values would trip the
+  secret scan of the agents folder.
+- `apiKeyHelper` must go: with it, Claude Code acts as an API key client
+  and leaves out that header, so Anthropic would refuse the token.
+- Set the placeholder in these managed settings, not in `sandbox_env`:
+  from the managed settings `env`, Claude Code makes no direct calls to
+  `api.anthropic.com` (from the process environment it tries a few
+  profile lookups, which the proxy refuses; it still works).
+- Features that need your account profile rather than the API (such as
+  Claude in Chrome) don't work with a setup token, gateway or not.
+
 ## What the sandbox sees
 
 - The route URL `http://sandbox-gateway:8080/NAME/...` — via `@GATEWAY@` in

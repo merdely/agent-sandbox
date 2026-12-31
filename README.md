@@ -258,7 +258,13 @@ Claude Code login and saves it back when it exits. Copies drift apart
 when several sandboxes run at once: a sandbox refreshing its login
 leaves the others' copies stale, and you end up running `/login` again.
 
-To log in once for all of them, create a long-lived token and save it:
+The safest way is to not put your login in the sandbox at all: send the
+subscription through the credential gateway, which swaps a placeholder
+for your token, so the agent can't read it. See
+[Claude subscription through the gateway](GATEWAY.md#claude-subscription-through-the-gateway).
+
+Or, keeping subscription mode, log in once for all of them with a
+long-lived token:
 
 ```sh
 agent --subscription --shell   # or on this machine, if Claude Code is installed
